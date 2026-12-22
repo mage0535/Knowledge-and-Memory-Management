@@ -452,7 +452,7 @@ def test_pipeline_v5_dual_file_assets_no_self_link_and_dry_run_clean(monkeypatch
         "_get_llm_session",
         lambda: type("S", (), {"post": staticmethod(fake_llm_post)})(),
     )
-    monkeypatch.setattr(pipe_mod, "analyze_diagrams_vlm", lambda imgs, title="": [{**i, "vlm_caption": "主板硬件分布图", "vlm_kind": "photo", "vlm_markdown": ""} for i in imgs])
+    monkeypatch.setattr(pipe_mod, "analyze_diagrams_vlm", lambda imgs, title="", **kw: [{**i, "vlm_caption": "主板硬件分布图", "vlm_kind": "photo", "vlm_markdown": ""} for i in imgs])
 
     # Dry run must have zero disk side effects (except seeded notes)
     dry = pipe_mod.ingest_link(
@@ -533,3 +533,206 @@ def test_sse_utf8_decoding_without_charset_header():
     parsed = ma_mod._parse_vlm_response({"mode": "responses"}, vlm_resp)
     assert parsed["figures"][0]["caption"] == "整体方案架构图：云端大脑直连网关"
     assert "æ•" not in parsed["figures"][0]["caption"]
+
+
+def test_rag_and_discovery_exclude_source_md(monkeypatch, tmp_path: Path):
+    import sqlite3
+    import knowledge_discovery
+    from notes_rag import search_notes
+    from notes_rag.index import get_notes_index
+
+    notes_root = tmp_path / "notes"
+    topic_dir = notes_root / "专业技术" / "RobotNote"
+    topic_dir.mkdir(parents=True)
+    (topic_dir / "RobotNote.md").write_text("# RobotNote\nESP32 architecture overview.\n", encoding="utf-8")
+    (topic_dir / "source.md").write_text("# RobotNote Full Source\nunique_source_only_token_xyz\n", encoding="utf-8")
+
+    monkeypatch.setenv("KMM_NOTES_DIR", str(notes_root))
+    idx = get_notes_index(notes_root)
+    with sqlite3.connect(str(idx.db_path)) as conn:
+        conn.execute(
+            "INSERT INTO docs(rel_path, abs_path, mtime_ns, size, title, category, content) VALUES (?, ?, 1, 10, 'source', '专业技术', 'stale source row')",
+            ("专业技术/RobotNote/source.md", str(topic_dir / "source.md")),
+        )
+        idx._known_meta["专业技术/RobotNote/source.md"] = (1, 10)
+    idx.invalidate()
+
+    hits = search_notes("RobotNote")
+    assert any(h["title"] == "RobotNote" for h in hits)
+    assert all(not str(h.get("url", "")).endswith("/source.md") and h.get("title") != "source" for h in hits)
+    assert not any(str(h.get("url", "")).endswith("/source.md") for h in search_notes("unique_source_only_token_xyz"))
+
+    disc = knowledge_discovery.discover_new_notes(days=7)
+    assert any(item["title"] == "RobotNote" for item in disc)
+    assert all(not item["path"].endswith("source.md") for item in disc)
+
+
+def test_smart_vlm_candidate_selection_and_finalize_orphan_cleanup(tmp_path: Path):
+    from PIL import ImageDraw
+    from knowledge_collector import media_assets as ma_mod
+
+    stage = tmp_path / "stage"
+    stage.mkdir()
+
+    dark_path = stage / "img_01.png"
+    Image.new("RGB", (900, 600), (4, 4, 4)).save(dark_path, format="PNG")
+
+    arch_img = Image.new("RGB", (720, 520), (245, 245, 245))
+    draw = ImageDraw.Draw(arch_img)
+    for y in range(40, 480, 60):
+        draw.rectangle([50, y, 660, y + 30], fill=(20, 60, 140))
+    arch_path = stage / "img_02.png"
+    arch_img.save(arch_path, format="PNG")
+
+    downloaded = [
+        {"index": 1, "original_url": "https://cdn.example.com/dark.png", "local_path": str(dark_path), "rel_path": "assets/img_01.png", "width": 900, "height": 600, "caption": "视频封面"},
+        {"index": 2, "original_url": "https://cdn.example.com/arch.png", "local_path": str(arch_path), "rel_path": "assets/img_02.png", "width": 720, "height": 520, "caption": "系统架构对比"},
+    ]
+    ctx = "下面详细对比硬件参数与系统架构选型：\n![系统架构对比](https://cdn.example.com/arch.png)\n避坑清单。"
+    selected = ma_mod._select_vlm_candidates(downloaded, 1, context_text=ctx)
+    assert len(selected) == 1
+    assert selected[0]["index"] == 2
+
+    dest = tmp_path / "note" / "assets"
+    dest.mkdir(parents=True)
+    stale_orphan = dest / "img_99.png"
+    stale_orphan.write_bytes(b"old")
+    keep_misc = dest / "notes.txt"
+    keep_misc.write_text("keep", encoding="utf-8")
+
+    # Empty downloaded list must NOT wipe existing assets
+    assert ma_mod.finalize_assets_dir([], dest) == []
+    assert stale_orphan.exists()
+
+    finalized = ma_mod.finalize_assets_dir(downloaded, dest)
+    assert len(finalized) == 2
+    assert (dest / "img_01.png").exists() and (dest / "img_02.png").exists()
+    assert ((dest / "img_02.png").stat().st_mode & 0o777) == 0o644
+    assert not stale_orphan.exists()
+    assert keep_misc.exists()
+
+
+def test_channels_csdn_github_xhs_web_bs4_and_citation_denoise(monkeypatch):
+    from knowledge_collector import citation_expander as ce
+    from knowledge_collector import web as web_mod
+    from knowledge_collector.channels import csdn, github, xiaohongshu
+
+    csdn_html = (
+        "<html><head><title>CSDN Guide</title></head><body>"
+        "<h1 id='articleContentId'>CSDN 架构实战</h1><span class='follow-nickName'>AuthorA</span>"
+        "<div id='content_views'><p>正文开始</p>"
+        "<img data-src='https://img-blog.csdnimg.cn/arch1.png' alt='架构图' />"
+        "<div class='recommend-box'>推荐广告</div></div></body></html>"
+    )
+    monkeypatch.setattr(csdn, "http_get", lambda url, timeout=20, impersonate=True, headers=None: (200, url, csdn_html))
+    c_res = csdn.CsdnAdapter().fetch("https://blog.csdn.net/u/article/details/1")
+    assert c_res.image_assets == ["https://img-blog.csdnimg.cn/arch1.png"]
+    assert "推荐广告" not in c_res.content_blocks[0]["text"]
+
+    gh_readme = "# Demo\n\n![System](docs/system.png)\n![Ext](https://cdn.example.com/ext.png)\n"
+    monkeypatch.setattr(github, "http_get", lambda url, timeout=20, impersonate=False: (200, url, gh_readme if "README.md" in url else "<html></html>"))
+    g_res = github.GitHubAdapter().fetch("https://github.com/org/demo")
+    assert "https://raw.githubusercontent.com/org/demo/HEAD/docs/system.png" in g_res.image_assets
+    assert "https://cdn.example.com/ext.png" in g_res.image_assets
+
+    monkeypatch.delenv("KMM_XHS_INLINE_OCR", raising=False)
+    xhs_state = json.dumps({"note": {"noteDetailMap": {"1": {"note": {"title": "小红书笔记", "desc": "干货分享", "user": {"nickname": "作者"}, "imageList": [{"urlDefault": "https://sns-img.xhscdn.com/pic1.jpg"}]}}}}})
+    xhs_html = f"<html><body><script>window.__INITIAL_STATE__ = {xhs_state}</script></body></html>"
+    ocr_calls: list[str] = []
+    monkeypatch.setattr(xiaohongshu, "http_get", lambda url, timeout=20, impersonate=True, headers=None: (200, url, xhs_html))
+    monkeypatch.setattr(xiaohongshu, "_ocr_image_url", lambda u: ocr_calls.append(u) or "unused")
+    x_res = xiaohongshu.XiaohongshuAdapter().fetch("https://www.xiaohongshu.com/explore/123456")
+    assert ocr_calls == []
+    assert "![配图1](https://sns-img.xhscdn.com/pic1.jpg)" in x_res.content_blocks[0]["text"]
+
+    bs_out = web_mod._extract_via_bs4("https://example.com/a", "<html><body><article><h2>节1</h2><img src='https://example.com/p.png' alt='流程图' /><p>内容文本</p></article></body></html>")
+    assert bs_out["image_assets"] == ["https://example.com/p.png"]
+
+    monkeypatch.setattr(
+        web_mod,
+        "fetch_url_material",
+        lambda url, strategy="auto", budget_seconds=12.0: {
+            "title": "X Ref",
+            "content": "# X Ref\nAuthor: a\nSource: https://x.com/a/status/1\nhttps://x.com/i/article/999 深度分析正文从这里开始。",
+            "extractor": "channel:x",
+        },
+    )
+    ref = ce._fetch_single_citation({"url": "https://x.com/a/status/1", "anchor": "ref", "domain": "x.com"})
+    assert ref["summary"].startswith("深度分析正文从这里开始")
+
+
+def test_fast_mode_analyze_timings_fallback_and_rclone_flags(monkeypatch, tmp_path: Path):
+    from cloud_sync import CloudSyncEngine
+    from knowledge_collector import llm_analyzer as llm_mod
+    from knowledge_collector import pipeline as pipe_mod
+
+    llm_mod.clear_llm_circuit_breakers()
+    monkeypatch.setenv("KMM_LLM_PROVIDER", "deepseek")
+    monkeypatch.setenv("KMM_LLM_API_KEY", "dummy-key")
+    monkeypatch.setenv("KMM_LLM_MODEL", "deepseek-chat")
+    analyzer = llm_mod.LlmKnowledgeAnalyzer()
+    analyzer.chunk_chars = 100
+
+    prompts: list[str] = []
+
+    def fake_json(prompt: str, timeout=None):
+        prompts.append(prompt)
+        return {"summary": "快速分析摘要", "claims": [{"text": "论点", "evidence": "依据", "confidence": 0.9}]}
+
+    monkeypatch.setattr(analyzer, "_call_llm_json", fake_json)
+    ko = analyzer.analyze({"title": "Big Doc", "content": "A" * 25000}, fast_mode=True)
+    assert len(prompts) == 1
+    assert ko.summary == "快速分析摘要"
+
+    seen_cmds: list[list[str]] = []
+    eng = object.__new__(CloudSyncEngine)
+    monkeypatch.setattr(eng, "_run", lambda cmd: seen_cmds.append(cmd) or type("P", (), {"returncode": 0, "stderr": ""})())
+    monkeypatch.setenv("KMM_ALLOWED_REMOTE_PREFIXES", "onedrive:Obsidian/Study")
+    eng.sync_to(str(tmp_path), "onedrive", "Obsidian/Study/Note")
+    assert "--transfers" in seen_cmds[0] and "--checkers" in seen_cmds[0]
+
+    # Pipeline timings + model_fallback_from + 0644 file permissions
+    notes_root = tmp_path / "notes"
+    monkeypatch.setenv("KMM_NOTES_DIR", str(notes_root))
+    monkeypatch.setenv("KMM_CATEGORIES", "专业技术,社会,艺术,音乐,财经与商业,其他")
+    monkeypatch.setattr(
+        pipe_mod,
+        "_extract_material",
+        lambda url, **kw: ({"title": "Perf Note", "content": "正文内容测试 " * 30, "content_blocks": [], "source_type": "web", "source_ref": url, "extractor": "test", "metadata": {}, "image_assets": []}, False),
+    )
+
+    class StubLlm:
+        available = True
+        last_compile_fallback_from = "openai-responses/gpt-6.3-astra: timeout"
+
+        def analyze(self, material, source_type="article", *, allowed_categories=None, fast_mode=False):
+            return llm_mod.KnowledgeAnalyzer().analyze(material, source_type)
+
+        def compile_study_note(self, **kwargs):
+            return "## 📖 概览与核心结论\n【原文依据】测试编译内容足够长。" + "细节补充。" * 30, "openai-compatible/kimi-k3"
+
+    monkeypatch.setattr(pipe_mod, "LlmKnowledgeAnalyzer", lambda: StubLlm())
+    res = pipe_mod.ingest_link("https://example.com/perf", topic="Perf Note", expand_citations_flag=False, enrich_local_flag=False, dry_run=False)
+    assert res["model_used"] == "openai-compatible/kimi-k3"
+    assert res["model_fallback_from"] == "openai-responses/gpt-6.3-astra: timeout"
+    assert {"extract_s", "stage1_and_media_s", "compile_s", "write_s", "sync_s", "total_s"} <= set(res["timings"])
+    assert (Path(res["note_path"]).stat().st_mode & 0o777) == 0o644
+    assert (Path(res["source_archive_path"]).stat().st_mode & 0o777) == 0o644
+
+
+def test_video_keyframes_persisted_into_image_assets(monkeypatch, tmp_path: Path):
+    from knowledge_collector import scene_detector as sd_mod
+    from knowledge_collector import video as vid_mod
+
+    kf_dir = tmp_path / "kf"
+    kf_dir.mkdir()
+    frame_file = kf_dir / "frame_0000.jpg"
+    Image.new("RGB", (640, 360), (90, 130, 200)).save(frame_file, format="JPEG")
+
+    monkeypatch.setattr(vid_mod, "extract_metadata", lambda url, proxy=None: {"title": "Vid Demo", "id": "v1", "uploader": "Ch", "thumbnail": "https://i.ytimg.com/vi/v1/hqdefault.jpg", "_metadata_ok": True, "_canonical_url": url, "_platform": "youtube"})
+    monkeypatch.setattr(vid_mod, "extract_subtitles", lambda url, languages=None, proxy=None: [{"start": 0.0, "end": 5.0, "text": "hello demo"}])
+    monkeypatch.setattr(sd_mod, "extract_remote_video_timeline", lambda url, **kw: [{"timestamp": "00:00:02.000", "keyframe": str(frame_file), "ocr_text": "架构对比图", "transcript": "hello"}])
+
+    out = vid_mod.fetch_video_material("https://www.youtube.com/watch?v=v1", include_keyframes=True, keep_keyframes_dir=kf_dir)
+    assert any(i.get("path") == str(frame_file) for i in out["image_assets"])
+    assert any(i.get("url") == "https://i.ytimg.com/vi/v1/hqdefault.jpg" for i in out["image_assets"])

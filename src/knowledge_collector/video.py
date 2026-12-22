@@ -243,7 +243,7 @@ def _extract_kuaishou_graphql(url: str, *, cookies_file: str | None, resolved_pr
     mu, cap = str(photo.get("photoUrl") or "").strip(), str(photo.get("caption") or "").strip()
     if not mu and not cap:
         return None
-    return {"title": cap or url, "id": str(photo.get("id") or pid), "uploader": str(((detail.get("author") or {}).get("name")) or "").strip(), "duration": _ms_to_seconds(photo.get("duration")), "description": cap, "_canonical_url": url, "_direct_media_url": mu, "_metadata_ok": True, "_extraction_error": ""}
+    return {"title": cap or url, "id": str(photo.get("id") or pid), "uploader": str(((detail.get("author") or {}).get("name")) or "").strip(), "duration": _ms_to_seconds(photo.get("duration")), "description": cap, "thumbnail": str(photo.get("coverUrl") or "").strip(), "_canonical_url": url, "_direct_media_url": mu, "_metadata_ok": True, "_extraction_error": ""}
 
 
 def _extract_cn_short_video_ssr(url: str, *, platform: str, proxy: str | None = None, cookies_file: str | None = None) -> dict[str, Any] | None:
@@ -292,7 +292,7 @@ def _extract_cn_short_video_ssr(url: str, *, platform: str, proxy: str | None = 
     if not direct_media_url and (not title or len(title) < 4) and any(m in page_txt.lower() for m in VIDEO_BLOCK_MARKERS):
         return {"title": f"{platform} verification required", "id": _extract_id_from_url(final_url), "_canonical_url": final_url, "_metadata_ok": False, "_extraction_error": f"{platform}_verification_or_cookie_required"}
     ok = bool(direct_media_url or (title and len(title) >= 4))
-    return {"title": title or final_url, "id": _extract_id_from_url(final_url), "uploader": author, "duration": duration, "description": description, "_canonical_url": final_url, "_direct_media_url": direct_media_url, "_metadata_ok": ok, "_extraction_error": "" if ok else f"{platform}_metadata_not_found"}
+    return {"title": title or final_url, "id": _extract_id_from_url(final_url), "uploader": author, "duration": duration, "description": description, "thumbnail": og("og:image"), "_canonical_url": final_url, "_direct_media_url": direct_media_url, "_metadata_ok": ok, "_extraction_error": "" if ok else f"{platform}_metadata_not_found"}
 
 
 def extract_metadata(url: str, *, proxy: str | None = None, cookies_file: str | None = None) -> dict[str, Any]:
@@ -528,7 +528,7 @@ def _extract_description_links(description: str) -> list[dict[str, str]]:
     return links[:20]
 
 
-def fetch_video_material(url: str, *, extract_subtitles_flag: bool = True, use_asr: bool = True, include_keyframes: bool = False, proxy: str | None = None) -> dict[str, Any]:
+def fetch_video_material(url: str, *, extract_subtitles_flag: bool = True, use_asr: bool = True, include_keyframes: bool = False, proxy: str | None = None, keep_keyframes_dir: str | Path | None = None) -> dict[str, Any]:
     validate_public_url(url, check_dns=False)
     metadata = extract_metadata(url, proxy=proxy)
     plat, canonical = str(metadata.get("_platform") or detect_platform(url)), str(metadata.get("_canonical_url") or url)
@@ -548,9 +548,17 @@ def fetch_video_material(url: str, *, extract_subtitles_flag: bool = True, use_a
     if include_keyframes and metadata.get("_metadata_ok"):
         try:
             from .scene_detector import extract_remote_video_timeline
-            timeline = extract_remote_video_timeline(canonical, transcript=transcript, segments=segments, proxy=_resolve_proxy_for_platform(plat, proxy), platform=plat)
+            timeline = extract_remote_video_timeline(canonical, transcript=transcript, segments=segments, proxy=_resolve_proxy_for_platform(plat, proxy), platform=plat, keep_keyframes_dir=keep_keyframes_dir)
         except Exception:
             timeline = []
+    image_assets: list[dict[str, Any]] = []
+    for c in timeline:
+        if (kf := str(c.get("keyframe") or "").strip()) and Path(kf).is_file():
+            ts = str(c.get("timestamp") or "").strip()
+            image_assets.append({"path": kf, "caption": f"关键帧 {ts}".strip()})
+    thumb = str(metadata.get("thumbnail") or "").strip()
+    if thumb.startswith(("http://", "https://")) and not any(thumb == i.get("url") for i in image_assets):
+        image_assets.append({"url": thumb, "caption": f"{title[:60]} 视频封面"})
     parts = [
         f"Source: {canonical}", f"Platform: {plat}", f"Uploader: {metadata.get('uploader', 'unknown')}", f"Duration: {metadata.get('duration', 'unknown')}",
         *([f"\n--- Description ---\n{description[:4000]}"] if description else []),
@@ -558,9 +566,9 @@ def fetch_video_material(url: str, *, extract_subtitles_flag: bool = True, use_a
         *([("\n--- Keyframe OCR ---\n" + "\n".join(fl))] if (fl := [f"[{c.get('timestamp', '00:00:00')}] OCR: {c['ocr_text']}" for c in timeline if c.get("ocr_text")]) else []),
     ]
     return {
-        "title": title, "content": "\n".join(parts).strip(), "transcript": transcript, "segments": segments, "timeline_chunks": timeline,
+        "title": title, "content": "\n".join(parts).strip(), "transcript": transcript, "segments": segments, "timeline_chunks": timeline, "image_assets": image_assets,
         "source_type": "video", "source_ref": canonical, "extractor": f"yt-dlp+{method}" if method != "none" else "yt-dlp",
-        "metadata": {"platform": plat, "video_id": video_id, "duration": metadata.get("duration"), "uploader": metadata.get("uploader", ""), "subtitle_count": len(segments), "transcript_method": method, "transcript_chars": len(transcript), "outbound_links": _extract_description_links(description), "timeline_chunk_count": len(timeline), "_metadata_ok": bool(metadata.get("_metadata_ok")), "extraction_error": str(metadata.get("_extraction_error") or "")},
+        "metadata": {"platform": plat, "video_id": video_id, "duration": metadata.get("duration"), "uploader": metadata.get("uploader", ""), "thumbnail": thumb, "subtitle_count": len(segments), "transcript_method": method, "transcript_chars": len(transcript), "outbound_links": _extract_description_links(description), "timeline_chunk_count": len(timeline), "_metadata_ok": bool(metadata.get("_metadata_ok")), "extraction_error": str(metadata.get("_extraction_error") or "")},
     }
 
 

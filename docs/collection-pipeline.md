@@ -1,10 +1,15 @@
-# 知识采集管线 — 全工具清单 (v0.4.1)
+# 知识采集管线 — 全工具清单 (v0.5.1)
 
 ## 总览
 
-本插件集成了 KMM 公开运行时中的全模态采集、引用展开、精炼、检索与安全归档工具链。
+本插件集成了 KMM 公开运行时中的全模态采集、图文归档与 VLM 图表解析、自适应多模型深度笔记编译、引用展开与安全云同步工具链。
 
-**最新更新 (2026-12-22, v0.4.1 多模型高可用、中文 FTS5 双字索引与并发/缓存收敛)：**
+**最新更新 (2026-12-22, v0.5.1 / v0.5.0 双文件图文笔记本、批量 VLM 读图与自适应多模型调度)：**
+- **双文件分离归档与配图本地化 (`note_generator.py` / `media_assets.py` / `pipeline.py`)**：主笔记 `<分类>/<主题名>/<主题名>.md` 专注精炼知识结构与扩展，完整带图原文入库 `source.md` 并通过 `[[source|...]]` 互链；`assets/img_XX.ext` 自动下载去重并清理重采孤儿文件（`0644` 权限），`notes_rag` 与 `knowledge_discovery` 自动排除 `source.md`。
+- **智能 VLM 选图 + 全渠道配图保留**：过滤纯黑/低对比度视频暗帧并按邻近关键词加权挑选最多 6 张图表做单次批量 VLM 提取（含 RapidOCR 兜底）；覆盖 X Draft.js `MEDIA`/`media_entities`、公众号、知乎、掘金、CSDN、GitHub README 相对路径、小红书、通用 HTML 与视频关键帧。
+- **自适应多模型路由与并发性能**：基于任务阶段、`model_profile`（`auto`/`deep`/`fast`）、`KMM_MODEL_SELECTION_FILE` 与可选 `model` 在多提供商之间动态切换与 60s 熔断容灾；修复 `text/event-stream` UTF-8 字节解码，支持媒体下载+VLM 与预分析并发、`rclone --transfers/--checkers` 与 `timings` 遥测，并扩充 `kmm_read_note`（共 14 个 MCP 工具，`360s` 代理超时）。
+
+**v0.4.1 多模型高可用与中文 2-gram FTS5 延续保留：**
 - **多模型故障转移与防卡死 (`llm_analyzer.py`)**：支持有序主备链（`KMM_LLM_*` → `KMM_LLM_FALLBACK_*` → `KMM_LLM_FALLBACKS`，同时兼容标准 Chat Completions 与 `openai-responses` SSE），内置按端点 60s 熔断器、DeepSeek 自动 `json_mode`、SenseNova 自动 `thinking: {"type": "disabled"}`、Map 全败跳过 Reduce 与 JSON 边界切片提取。
 - **中文 2-gram FTS5 + 召回超时收敛 (`notes_rag`)**：`docs_fts` 支持中文双字切分索引与自动 `v2_cjk_bigram` 表迁移（2 字及多字中文直走 FTS5，不回落全表 `LIKE`），`NotesRAGManager.search` 新增 `KMM_SEARCH_TIMEOUT` 外层并发预算。
 - **无负缓存与并发护栏 (`pipeline.py`)**：失败视频与空正文不再写入 `_EXTRACT_CACHE`，命中/入库统一深拷贝隔离并支持同键单飞合并，重任务（视频 ASR/文档解析）经 `KMM_MAX_HEAVY_JOBS` 信号量限流，`_search_tavily` 与 YouTube oEmbed 并入共享连接池。

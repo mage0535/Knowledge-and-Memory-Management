@@ -68,9 +68,13 @@ def extract_timeline_chunks(transcript: str, scenes: list[dict[str, Any]], keyfr
     ]
 
 
-def extract_scene_timeline(video_path: str, *, transcript: str = "", segments: list[dict[str, Any]] | None = None, max_frames: int = 12) -> list[dict[str, Any]]:
+def extract_scene_timeline(video_path: str, *, transcript: str = "", segments: list[dict[str, Any]] | None = None, max_frames: int = 12, keep_keyframes_dir: str | Path | None = None) -> list[dict[str, Any]]:
     if not (scenes := detect_scenes(video_path)):
         return extract_timeline_chunks(transcript, [], [], segments=segments, max_frames=max_frames)
+    if keep_keyframes_dir is not None:
+        out_dir = Path(keep_keyframes_dir)
+        out_dir.mkdir(parents=True, exist_ok=True)
+        return extract_timeline_chunks(transcript, scenes, select_keyframes(video_path, scenes, max_frames=max_frames, output_dir=out_dir), segments=segments, max_frames=max_frames)
     with tempfile.TemporaryDirectory(prefix="kmm-frames-") as tmpdir:
         chunks = extract_timeline_chunks(transcript, scenes, select_keyframes(video_path, scenes, max_frames=max_frames, output_dir=tmpdir), segments=segments, max_frames=max_frames)
         for c in chunks:
@@ -78,7 +82,7 @@ def extract_scene_timeline(video_path: str, *, transcript: str = "", segments: l
         return chunks
 
 
-def extract_remote_video_timeline(url: str, *, transcript: str = "", segments: list[dict[str, Any]] | None = None, max_frames: int = 10, proxy: str = "", platform: str = "generic", cookies_file: str | None = None) -> list[dict[str, Any]]:
+def extract_remote_video_timeline(url: str, *, transcript: str = "", segments: list[dict[str, Any]] | None = None, max_frames: int = 10, proxy: str = "", platform: str = "generic", cookies_file: str | None = None, keep_keyframes_dir: str | Path | None = None) -> list[dict[str, Any]]:
     from .video import _base_ytdlp_cmd, _resolve_proxy_for_platform, _subprocess_env_for_platform
     rp = _resolve_proxy_for_platform(platform, proxy or None)
     with tempfile.TemporaryDirectory(prefix="kmm-vid-") as tmpdir:
@@ -88,7 +92,7 @@ def extract_remote_video_timeline(url: str, *, transcript: str = "", segments: l
                 return []
         except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
             return []
-        return extract_scene_timeline(str(v[0]), transcript=transcript, segments=segments, max_frames=max_frames) if (v := [p for p in Path(tmpdir).iterdir() if p.is_file()]) else []
+        return extract_scene_timeline(str(v[0]), transcript=transcript, segments=segments, max_frames=max_frames, keep_keyframes_dir=keep_keyframes_dir) if (v := [p for p in Path(tmpdir).iterdir() if p.is_file()]) else []
 
 
 def _get_ocr_engine() -> tuple[str, Any]:

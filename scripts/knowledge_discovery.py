@@ -24,6 +24,8 @@ from runtime_support import resolve_notes_root
 def discover_new_notes(days: int = 7) -> list[dict]:
     cutoff, results = time.time() - (days * 86400), []
     for path in sorted(resolve_notes_root().rglob("*.md")):
+        if path.name == "source.md":
+            continue
         try:
             st = path.stat()
         except OSError:

@@ -211,6 +211,7 @@ class LlmKnowledgeAnalyzer:
         self._deterministic = KnowledgeAnalyzer()
         self.targets = self._load_targets()
         self._active_target: LlmTarget | None = self.targets[0] if self.targets else None
+        self.last_compile_fallback_from: str = ""
         self.provider = self._active_target.provider if self._active_target else os.environ.get("KMM_LLM_PROVIDER", "").strip()
         self.api_key = self._active_target.api_key if self._active_target else os.environ.get("KMM_LLM_API_KEY", "").strip()
         self.base_url = self._active_target.base_url if self._active_target else os.environ.get("KMM_LLM_BASE_URL", "").strip().rstrip("/")
@@ -343,15 +344,23 @@ class LlmKnowledgeAnalyzer:
         ordered_ready = [t for _, t in sorted(enumerate(ready), key=_sort_key)]
         return ordered_ready + tripped[:1] if ordered_ready else tripped[:1]
 
-    def analyze(self, material: dict[str, Any] | str | None, source_type: str = "article", *, allowed_categories: tuple[str, ...] | None = None) -> KnowledgeObject:
+    def analyze(
+        self,
+        material: dict[str, Any] | str | None,
+        source_type: str = "article",
+        *,
+        allowed_categories: tuple[str, ...] | None = None,
+        fast_mode: bool = False,
+    ) -> KnowledgeObject:
         if not self.available:
             return self._deterministic_with_metadata(material, source_type, extractor="deterministic")
         errors: list[str] = []
-        primary_target = self.targets[0]
-        for idx, target in enumerate(self._ordered_targets()):
+        ordered = self.select_targets(task_kind="analyze", model_profile="fast") if fast_mode else self._ordered_targets()
+        primary_target = ordered[0]
+        for idx, target in enumerate(ordered):
             self._active_target = target
             try:
-                obj = self._llm_analyze(material, source_type, allowed_categories=allowed_categories)
+                obj = self._llm_analyze(material, source_type, allowed_categories=allowed_categories, fast_mode=fast_mode)
                 if obj and (obj.get("claims") or obj.get("summary")):
                     ko = self._deterministic.analyze(material, source_type)
                     for k in ("claims", "concepts", "action_items", "risks", "open_questions", "summary"):
@@ -488,7 +497,10 @@ class LlmKnowledgeAnalyzer:
             f"=== 原文素材 ===\n{source_slice}\n"
         )
 
+        self.last_compile_fallback_from = ""
         max_toks = max(self.max_tokens, 6144)
+        compile_errors: list[str] = []
+        first_target = targets[0]
         for target in targets:
             self._active_target = target
             try:
@@ -496,49 +508,70 @@ class LlmKnowledgeAnalyzer:
                 raw_out = self._call_llm_text(prompt, system=system_msg, max_tokens=max_toks, timeout=eff_to, stream=True)
                 cleaned = _clean_compiled_markdown(raw_out, title=title)
                 if len(cleaned) >= 350 and "## " in cleaned:
+                    if compile_errors:
+                        self.last_compile_fallback_from = compile_errors[-1]
+                    elif target != first_target:
+                        self.last_compile_fallback_from = f"{first_target.provider}/{first_target.model}: skipped"
                     return cleaned, f"{target.provider}/{target.model}"
+                msg = f"short output ({len(cleaned)} chars)"
+                compile_errors.append(f"{target.provider}/{target.model}: {msg}")
                 logger.warning("Compiled note too short from %s (%d chars)", target.model, len(cleaned))
                 self._trip_circuit(target)
             except Exception as exc:
+                msg = str(exc)[:180] or type(exc).__name__
+                compile_errors.append(f"{target.provider}/{target.model}: {msg}")
                 self._trip_circuit(target)
-                logger.warning("Deep note compile failed (%s/%s): %s", target.provider or "custom", target.model, str(exc)[:180])
+                logger.warning("Deep note compile failed (%s/%s): %s", target.provider or "custom", target.model, msg)
+        if compile_errors:
+            self.last_compile_fallback_from = " | ".join(compile_errors[:3])
         return "", ""
 
-    def _llm_analyze(self, material: dict[str, Any] | str | None, source_type: str, *, allowed_categories: tuple[str, ...] | None = None) -> dict[str, Any] | None:
+    def _llm_analyze(
+        self,
+        material: dict[str, Any] | str | None,
+        source_type: str,
+        *,
+        allowed_categories: tuple[str, ...] | None = None,
+        fast_mode: bool = False,
+    ) -> dict[str, Any] | None:
         text = str(material.get("content") or material.get("text") or "") if isinstance(material, dict) else (material if isinstance(material, str) else "")
         if len(text.strip()) < 20:
             return None
         t = self._current_target()
         eff_req_timeout = float(t.timeout or self.request_timeout)
         deadline = time.monotonic() + max(5.0, self.budget_seconds, eff_req_timeout + 5.0)
-        chunks = self._split_chunks(text)
-        source_body = chunks[0]
         lang_inst = _output_language_instruction()
         lang_suffix = f" {lang_inst}" if lang_inst else ""
-        if len(chunks) > 1:
-            part_notes, map_ok, pool = [c[:1500] for c in chunks], 0, ThreadPoolExecutor(max_workers=min(4, len(chunks)))
-            try:
-                fmap = {}
-                for idx, chunk in enumerate(chunks, 1):
-                    if (rem := deadline - time.monotonic()) <= 8.0:
-                        break
-                    p = f'Summarize part {idx}/{len(chunks)} of this {source_type}.{lang_suffix} Extract all key claims, technical concepts, entities, and outbound URLs verbatim as JSON:\n{{"summary": "...", "points": ["..."]}}\n\nText:\n{chunk}'
-                    fmap[pool.submit(self._call_llm_json, p, timeout=min(eff_req_timeout, max(8.0, rem - 5.0)))] = idx - 1
+        if fast_mode:
+            cleaned_text = text.strip()
+            source_body = f"{cleaned_text[:7500]}\n\n[...]\n\n{cleaned_text[-2000:]}" if len(cleaned_text) > 10000 else cleaned_text
+        else:
+            chunks = self._split_chunks(text)
+            source_body = chunks[0]
+            if len(chunks) > 1:
+                part_notes, map_ok, pool = [c[:1500] for c in chunks], 0, ThreadPoolExecutor(max_workers=min(4, len(chunks)))
                 try:
-                    for fut in as_completed(fmap, timeout=max(1.0, deadline - time.monotonic() - 5.0)):
-                        try:
-                            if mapped := fut.result():
-                                part_notes[fmap[fut]] = json.dumps(mapped, ensure_ascii=False)
-                                map_ok += 1
-                        except Exception as exc:
-                            logger.warning("LLM map chunk %d failed: %s", fmap[fut], exc)
-                except TimeoutError:
-                    pass
-            finally:
-                pool.shutdown(wait=False, cancel_futures=True)
-            if map_ok == 0:
-                raise RuntimeError("all LLM map chunks failed")
-            source_body = "\n\n".join(part_notes)[: self.chunk_chars]
+                    fmap = {}
+                    for idx, chunk in enumerate(chunks, 1):
+                        if (rem := deadline - time.monotonic()) <= 8.0:
+                            break
+                        p = f'Summarize part {idx}/{len(chunks)} of this {source_type}.{lang_suffix} Extract all key claims, technical concepts, entities, and outbound URLs verbatim as JSON:\n{{"summary": "...", "points": ["..."]}}\n\nText:\n{chunk}'
+                        fmap[pool.submit(self._call_llm_json, p, timeout=min(eff_req_timeout, max(8.0, rem - 5.0)))] = idx - 1
+                    try:
+                        for fut in as_completed(fmap, timeout=max(1.0, deadline - time.monotonic() - 5.0)):
+                            try:
+                                if mapped := fut.result():
+                                    part_notes[fmap[fut]] = json.dumps(mapped, ensure_ascii=False)
+                                    map_ok += 1
+                            except Exception as exc:
+                                logger.warning("LLM map chunk %d failed: %s", fmap[fut], exc)
+                    except TimeoutError:
+                        pass
+                finally:
+                    pool.shutdown(wait=False, cancel_futures=True)
+                if map_ok == 0:
+                    raise RuntimeError("all LLM map chunks failed")
+                source_body = "\n\n".join(part_notes)[: self.chunk_chars]
 
         cat_inst = f'  "category": "pick strictly one from {list(allowed_categories)}",\n  "category_confidence": 0.0-1.0,\n' if allowed_categories else ""
         lang_line = f"{lang_inst}\n" if lang_inst else ""

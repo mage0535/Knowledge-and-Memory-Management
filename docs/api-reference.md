@@ -1,22 +1,22 @@
 # KMM API Reference
 
-Version 0.4.1
+Version 0.5.1
 
-## Unified Pipeline, Multi-Model LLM, Caching & Indexing (v0.4.1 / v0.4.0)
+## Unified Pipeline, Dual-File Notes, Multi-Model Routing & Indexing (v0.5.1)
 
-### Multi-Model Failover & Protocol Modes (`knowledge_collector.llm_analyzer`)
+### Multi-Model Adaptive Routing & Protocol Modes (`knowledge_collector.llm_analyzer`)
 
-- `LlmKnowledgeAnalyzer`: Supports an ordered failover chain built from `KMM_LLM_*` -> `KMM_LLM_FALLBACK_*` -> `KMM_LLM_FALLBACKS` JSON entries, covering standard Chat Completions and `openai-responses` / `codex-responses` SSE streams (`_extract_sse_responses_text`).
-- `clear_llm_circuit_breakers()` & per-endpoint breaker (`KMM_LLM_CIRCUIT_SECONDS=60`): Automatically skips recently failed model endpoints, strips markdown fences/slices JSON boundaries, disables reasoning chains on SenseNova (`KMM_LLM_DISABLE_THINKING`), enables JSON object output on DeepSeek (`KMM_LLM_JSON_MODE`), and aborts Map-Reduce before Reduce if all map chunks fail.
-- Key pipeline controls: `_HEAVY_SEM` (`KMM_MAX_HEAVY_JOBS=2`) bounds concurrent video ASR/document tasks, `_INFLIGHT_EVENTS` deduplicates concurrent identical URL extractions, negative video/empty extractions are never cached, cached payloads are deep-copied (`copy.deepcopy`), `KMM_ASYNC_SYNC=1` offloads post-write cloud sync, and `KMM_SEARCH_TIMEOUT` (`8s`) bounds outer `search_notes` aggregation.
+- `LlmKnowledgeAnalyzer`: Builds an ordered target pool from `KMM_LLM_*` -> `KMM_LLM_FALLBACK_*` -> `KMM_LLM_FALLBACKS` -> dynamic `KMM_MODEL_SELECTION_FILE`, covering standard Chat Completions and `openai-responses` / `codex-responses` SSE streams (`_extract_sse_text` with strict UTF-8 byte decoding via `_decode_response_text`).
+- `select_targets(task_kind, model_profile, model_override)` & `compile_study_note(...)`: Dynamically selects models across providers according to `model_profile` (`"auto"`, `"deep"`, `"fast"`), active Hermes/OpenMausBot selection, or explicit `model` override without single-model lock-in; exposes `last_compile_fallback_from`, `fast_mode=True` single-pass pre-analysis, 60s circuit breakers, SenseNova `disable_thinking`, and DeepSeek `json_mode`.
+- `media_assets` (`download_article_images`, `analyze_diagrams_vlm`, `finalize_assets_dir`): Downloads validated article images or local keyframes (`>=120px`, SHA-256 dedup, `0644` perms, stale `img_*` orphan cleanup), scores diagrams by contrast/luma + nearby text keywords (up to 6 figures), and runs single-batch VLM diagram caption/table extraction with RapidOCR fallback.
 
-### `ingest_link(url_or_path, *, category=None, topic=None, tags=None, expand_citations_flag=True, max_citations=5, enrich_local_flag=True, enrich_web_flag=False, use_llm=True, include_keyframes=False, strategy="auto", sync_remote=None, dry_run=False, use_cache=None) -> dict`
+### `ingest_link(url_or_path, *, ..., download_images=True, vlm_diagrams=True, deep_note=True, save_source_archive=True, model_profile="auto", model=None) -> dict`
 
-End-to-end link/document ingestion: bounded URL extraction cache (`KMM_EXTRACT_CACHE_TTL`, success-only + singleflight + deep copy) -> parallel `ThreadPoolExecutor` depth-1 outbound citation expansion, multi-model LLM/rule analysis, and local/web enrichment -> closed-set taxonomy classification -> atomic collision-safe Obsidian note `<notes_root>/<category>/<topic>/<topic>.md` (`invalidate_notes_index`) -> optional allowlisted cloud sync (`KMM_ASYNC_SYNC=1` background option).
+End-to-end link/video/document ingestion: bounded URL extraction cache -> concurrent depth-1 citation expansion, `fast_mode` pre-analysis, local KB enrichment (excluding self & `source.md`), and staged media download + batched VLM -> deep Obsidian note compilation (`<notes_root>/<category>/<topic>/<topic>.md` + `<topic>/source.md` + `assets/`) -> allowlisted `rclone` sync (`--transfers`/`--checkers`) + stage `timings` telemetry.
 
 ### `LocalNotesIndex` & `notes_rag.index`
 
-- `default_index_path(notes_root) -> Path`: Places the incremental SQLite WAL + FTS5 database outside `notes_root` (`notes_root.parent / ".kmm_fts.sqlite3"`) so OneDrive/rclone sync never picks up database files.
+- `default_index_path(notes_root) -> Path`: Places the incremental SQLite WAL + FTS5 database outside `notes_root` (`notes_root.parent / ".kmm_fts.sqlite3"`) and excludes `source.md` archives from `LocalNotesIndex._scan_markdown_files()`.
 - `get_notes_index(notes_root)` / `invalidate_notes_index(notes_root=None)`: Thread-safe FTS5 index lookup and write-time invalidation with `contextlib.closing` connection cleanup. Auto-migrates `meta.schema_ver` to `v2_cjk_bigram` to index overlapping CJK 2-grams inside `unicode61`.
 - `escape_fts_query(query, max_terms=8, *, expand_cjk_bigrams=False) -> str`: Escapes user queries into quoted FTS5 tokens to prevent operator syntax injection; `LocalNotesIndex.search` enables `expand_cjk_bigrams=True` for direct CJK substring recall while preserving exact matching for `book_fts` / `state.db`.
 - `NotesRAGManager._search_local_markdown(query, domains=None)`: Rejects directory-traversal `domains` escaping `notes_root` via `ValueError`.
@@ -25,7 +25,7 @@ End-to-end link/document ingestion: bounded URL extraction cache (`KMM_EXTRACT_C
 
 - `validate_public_url(url, *, check_dns=True) -> str`: Rejects non-HTTP(S) schemes, loopback/private/CGNAT/link-local/metadata IPs, and SSRF redirects (enforced across manual 7-hop redirect loops; bypasses DNS lookup only when explicit env proxies are active while still blocking literal private IPs/hostnames). Set `KMM_ALLOW_PRIVATE_URLS=1` only for local tests.
 - `validate_local_path_for_context(path) -> Path`: Under HTTP service requests (`http_request_context(True)`), blocks local file reads outside `KMM_ALLOWED_LOCAL_ROOTS` with `PermissionError`.
-- `src/http_service.py`: Fail-closed Bearer token enforcement (`KMM_SERVICE_TOKEN` or `KMM_SERVICE_TOKEN_FILE`); `GET /health` returns `401` unauthenticated and `200` (`version: "0.4.1"`) when authorized; `POST /v1/ingest` maps SSRF `ValueError` -> `400`, disallowed local path `PermissionError` -> `403`, and valid requests -> `200`.
+- `src/http_service.py`: Fail-closed Bearer token enforcement (`KMM_SERVICE_TOKEN` or `KMM_SERVICE_TOKEN_FILE`); `GET /health` returns `401` unauthenticated and `200` (`version: "0.5.1"`) when authorized; `POST /v1/ingest` maps SSRF `ValueError` -> `400`, disallowed local path `PermissionError` -> `403`, and valid requests -> `200`.
 
 ### Unified CLI (`scripts/kmm_cli.py` / `src/kmm_cli.py`)
 
@@ -358,9 +358,10 @@ POST uses the same JSON-RPC request shape as stdio mode:
 {"jsonrpc":"2.0","id":1,"method":"tools/list"}
 ```
 
-Tool names (13 tools):
+Tool names (14 tools):
 
 - `kmm_ingest_link`
+- `kmm_read_note`
 - `kmm_collect_web`
 - `kmm_collect_video`
 - `kmm_collect_article`
@@ -380,7 +381,7 @@ Tool names (13 tools):
 
 ```bash
 python3 -m compileall -q src scripts tests
-pytest -q                          # 145+ passed (v0.4.1 baseline)
+pytest -q                          # 160+ passed (v0.5.1)
 python3 scripts/kmm_e2e_smoke.py   # end-to-end validation
 python3 scripts/sensitive_scan.py  # privacy scan
 ```

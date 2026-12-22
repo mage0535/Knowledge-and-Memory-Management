@@ -51,7 +51,15 @@ class CloudSyncEngine:
         return subprocess.run(cmd, capture_output=True, text=True, env=os.environ.copy())
 
     def sync_to(self, local_path, remote, remote_path, flags=None):
-        return self._run(["rclone", "copy", str(local_path), self._remote_target(remote, remote_path, enforce_allowlist=True), "--update", "--create-empty-src-dirs", *(flags or ())])
+        extra = list(flags or ())
+        flag_str = " ".join(extra)
+        if "--transfers" not in flag_str:
+            transfers = max(1, min(int(os.environ.get("KMM_RCLONE_TRANSFERS", "6") or 6), 16))
+            extra.extend(["--transfers", str(transfers)])
+        if "--checkers" not in flag_str:
+            checkers = max(1, min(int(os.environ.get("KMM_RCLONE_CHECKERS", "8") or 8), 16))
+            extra.extend(["--checkers", str(checkers)])
+        return self._run(["rclone", "copy", str(local_path), self._remote_target(remote, remote_path, enforce_allowlist=True), "--update", "--create-empty-src-dirs", *extra])
 
     def sync_from(self, remote, remote_path, local_path):
         return self._run(["rclone", "copy", self._remote_target(remote, remote_path, enforce_allowlist=False), str(local_path), "--update"])

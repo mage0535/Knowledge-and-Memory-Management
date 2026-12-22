@@ -472,4 +472,4 @@ def test_llm_simplified_chinese_prompt_and_mcp_read_note(monkeypatch):
     assert captured and all("Simplified Chinese" in p for p in captured)
     assert "Analyze this " in captured[-1]
     assert "kmm_read_note" in mcp_server.TOOLS
-    assert mcp_server.SERVER_INFO["version"] == "0.5.0"
+    assert mcp_server.SERVER_INFO["version"] == "0.5.1"

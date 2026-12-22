@@ -280,15 +280,25 @@ def _extract_via_trafilatura(url: str, html: str) -> dict[str, Any]:
 def _extract_via_readability(url: str, html: str) -> dict[str, Any]:
     try:
         from readability import Document
+        from .channels._http import extract_html_fragment
+
         doc = Document(html)
-        text = _extract_text(BeautifulSoup(doc.summary(), "html.parser"))
-        return {"ok": True, "title": doc.short_title() or _html_title(html, url), "content": text, "extractor": "readability", "metadata": {"engine": "readability"}} if text else {"ok": False, "error": "no text extracted"}
+        frag_txt, _, images = extract_html_fragment(BeautifulSoup(doc.summary(), "html.parser"))
+        text = frag_txt or _extract_text(BeautifulSoup(doc.summary(), "html.parser"))
+        return {"ok": True, "title": doc.short_title() or _html_title(html, url), "content": text, "image_assets": images, "extractor": "readability", "metadata": {"engine": "readability"}} if text else {"ok": False, "error": "no text extracted"}
     except Exception as exc:
         return {"ok": False, "error": str(exc)}
 
 
 def _extract_via_bs4(url: str, html: str) -> dict[str, Any]:
-    return {"ok": True, "title": _html_title(html, url), "content": _extract_text(BeautifulSoup(html, "html.parser")) or url, "extractor": "requests+bs4", "metadata": {"engine": "bs4"}}
+    from .channels._http import extract_html_fragment
+
+    soup = BeautifulSoup(html, "html.parser")
+    root = soup.find("article") or soup.find("main") or soup.body or soup
+    text, _, images = extract_html_fragment(root)
+    if not text:
+        text = _extract_text(BeautifulSoup(html, "html.parser"))
+    return {"ok": True, "title": _html_title(html, url), "content": text or url, "image_assets": images, "extractor": "requests+bs4", "metadata": {"engine": "bs4"}}
 
 
 def _html_title(html: str, url: str) -> str:

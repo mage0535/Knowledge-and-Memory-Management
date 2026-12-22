@@ -128,7 +128,7 @@ class LocalNotesIndex:
                             continue
                         if entry.is_dir(follow_symlinks=False):
                             stack.append(Path(entry.path))
-                        elif entry.is_file(follow_symlinks=False) and entry.name.endswith(".md"):
+                        elif entry.is_file(follow_symlinks=False) and entry.name.endswith(".md") and entry.name != "source.md":
                             p = Path(entry.path)
                             rel = p.relative_to(self.notes_root).as_posix()
                             st = entry.stat(follow_symlinks=False)

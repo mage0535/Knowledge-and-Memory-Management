@@ -66,19 +66,32 @@ class GitHubAdapter(ChannelAdapter):
                 readme_html = art.get_text("\n", strip=True)
         except Exception:
             pass
-        readme_md = ""
+        readme_md, resolved_ref = "", ref
         for suffix in ([f"{ref}/README.md", f"{ref}/readme.md"] if ref else ["HEAD/README.md", "main/README.md", "master/README.md", "main/readme.md", "master/readme.md", "HEAD/README.zh-CN.md"]):
             try:
                 if (cand := http_get(f"https://raw.githubusercontent.com/{owner}/{repo}/{suffix}", timeout=15)[2].strip()):
                     readme_md = cand
+                    resolved_ref = resolved_ref or suffix.split("/", 1)[0]
                     break
             except Exception:
                 continue
         body_core = readme_md or readme_html
         if not body_core and not description:
             return fail_content("github", url, "failed to fetch GitHub repository README or HTML", title=title)
+        if body_core:
+            raw_base = f"https://raw.githubusercontent.com/{owner}/{repo}/{resolved_ref or 'HEAD'}/"
+
+            def _abs_gh_img(m: re.Match[str]) -> str:
+                alt, rel = m.group(1), m.group(2).strip()
+                if not rel or rel.startswith(("http://", "https://", "data:", "#")):
+                    return m.group(0)
+                clean_rel = re.sub(r"^(?:\./)+", "", rel).lstrip("/")
+                return f"![{alt}]({raw_base}{clean_rel})"
+
+            body_core = re.sub(r"!\[([^\]]*)\]\(([^)\s]+)\)", _abs_gh_img, body_core)
+        images = list(dict.fromkeys(u for u in re.findall(r"!\[[^\]]*\]\((https?://[^)\s]+)\)", body_core or "") if not u.lower().endswith(".svg")))[:20]
         lines = [f"# {title}", *([f"\n> {description}"] if description else []), *([f"\nTopics: {', '.join(topics[:15])}"] if topics else []), f"\nRepository: https://github.com/{owner}/{repo}", *(["\n## README\n\n" + body_core] if body_core else [])]
-        return ChannelContent(source_platform="github", source_url=url, title=title, author=owner, content_blocks=[{"type": "text", "text": "\n".join(lines).strip(), "order": 0, "source_ref": url}], extraction_quality="high" if readme_md else "medium", metadata={"repo": title, "topics": topics, "outbound_links": (html_links + extract_markdown_links(body_core))[:30]})
+        return ChannelContent(source_platform="github", source_url=url, title=title, author=owner, content_blocks=[{"type": "text", "text": "\n".join(lines).strip(), "order": 0, "source_ref": url}], image_assets=images, extraction_quality="high" if readme_md else "medium", metadata={"repo": title, "topics": topics, "outbound_links": (html_links + extract_markdown_links(body_core))[:30]})
 
     def _fetch_html_discussion(self, url: str, title_fallback: str) -> ChannelContent:
         soup = BeautifulSoup(http_get(url, timeout=20, impersonate=True)[2], "html.parser")

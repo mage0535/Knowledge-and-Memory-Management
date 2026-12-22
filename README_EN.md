@@ -9,13 +9,23 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-blue)](https://www.python.org/)
-[![Version 0.4.1](https://img.shields.io/badge/Version-0.4.1-blue)](plugin.yaml)
+[![Version 0.5.1](https://img.shields.io/badge/Version-0.5.1-blue)](plugin.yaml)
 [![yt-dlp 2026.12](https://img.shields.io/badge/yt--dlp-2026.12-green)](https://github.com/yt-dlp/yt-dlp)
 [![PRs Welcome](https://img.shields.io/badge/PRs-welcome-brightgreen)](https://github.com/mage0535/Knowledge-and-Memory-Management/pulls)
 
 [**中文文档**](README.md) | [**Collection Pipeline**](docs/collection-pipeline.md) | [**API Reference**](docs/api-reference.md)
 
 ---
+
+## What's New in v0.5.1 / v0.5.0
+
+- **Dual-File Obsidian Notes & Local Asset Archiving (`note_generator.py` + `media_assets.py` + `pipeline.py`)**:
+  - Splits every Obsidian note cleanly into a distilled study note (`<notes_root>/<Category>/<Topic>/<Topic>.md` with executive summary table, Mermaid architecture diagram, structured deep breakdown, explicit `【原文依据】` vs. `【延伸扩展】` provenance tags, `[[wikilinks]]`, and embedded diagrams) and a complete illustrated original archive (`source.md` + `assets/img_XX.ext`) linked via `[[source|...]]`.
+  - Downloads validated article images (SSRF-guarded, `<120px` icons skipped, SHA-256 deduplicated, `0644` permissions, orphan cleanup on re-ingest) across **X Long Articles (Draft.js `MEDIA` + `media_entities`), WeChat, Zhihu, Juejin, CSDN, GitHub READMEs, Xiaohongshu, generic HTML, and optional video keyframes**; excludes `source.md` from `notes_rag` FTS5 indexing and discovery so archives never pollute RAG recall.
+- **Smart Batched VLM Diagram Extraction & Adaptive Multi-Model Routing (`media_assets.py` + `llm_analyzer.py`)**:
+  - Filters dark/low-contrast video frames via thumbnail luma/contrast statistics and scores nearby diagram keywords to pick up to 6 key figures for a single batched multimodal VLM call (primary -> fallback VLM -> RapidOCR fallback).
+  - Removes single-model lock-in: selects dynamically across configured providers/models (OpenAI Responses, DeepSeek, SenseNova, etc.) using `model_profile` (`"auto"|"deep"|"fast"`), optional `model` override, and live `KMM_MODEL_SELECTION_FILE` updates with 60s circuit-breaking and `model_fallback_from` visibility.
+  - Decodes `text/event-stream` SSE payloads strictly as UTF-8 bytes, overlaps media download + VLM with fast pre-analysis/citations/enrichment, exposes `timings` telemetry, and adds `kmm_read_note` (`14` MCP tools total) plus `kmm_ingest_link` options (`download_images`, `vlm_diagrams`, `deep_note`, `save_source_archive`, `model_profile`, `model`).
 
 ## What's New in v0.4.0
 
@@ -212,7 +222,7 @@ Runs automatically every Sunday. Manual trigger:
 python3 knowledge_discovery.py
 ```
 
-### HTTP + MCP Shared Service (v0.4.1)
+### HTTP + MCP Shared Service (v0.5.1)
 
 ```bash
 # Start unified backend service with Bearer Token authentication
@@ -236,6 +246,10 @@ KMM_SERVICE_URL=http://127.0.0.1:18860 KMM_SERVICE_TOKEN_FILE=/path/to/bearer.ke
 | `KMM_EXTRACT_CACHE_TTL` | Bounded in-memory TTL cache duration (seconds) for extracted pipeline URLs |
 | `KMM_MAX_HEAVY_JOBS` | Bounded concurrency semaphore for heavy video ASR / document jobs (default `2`) |
 | `KMM_ASYNC_SYNC` | Set to `1` to run post-write cloud sync in the background without blocking ingestion response |
+| `KMM_BROKER_URL` / `KMM_BROKER_API_KEY_ENV` / `KMM_MODEL_SELECTION_FILE` | Multi-model broker base URL, key env var name, and dynamic active-model selection JSON path |
+| `KMM_VISION_URL` / `KMM_VISION_MODEL` / `KMM_VISION_FALLBACK_URL` / `KMM_VISION_FALLBACK_MODEL` | Primary & fallback batched VLM endpoints and model IDs (up to 6 figures per call) |
+| `KMM_RCLONE_TRANSFERS` / `KMM_RCLONE_CHECKERS` | Concurrency flags for `rclone copy` (`--transfers` / `--checkers`, defaults `6` / `8`) |
+| `KMM_PROXY_TIMEOUT` | MCP stdio proxy request timeout in seconds (default `360`) |
 | `KMM_SEARCH_TIMEOUT` | Outer concurrency budget (seconds) for multi-layer `search_notes` aggregation (default `8`) |
 | `KMM_LLM_FALLBACK_PROVIDER` / `KMM_LLM_FALLBACK_BASE_URL` / `KMM_LLM_FALLBACK_MODEL` / `KMM_LLM_FALLBACK_API_KEY` | Secondary LLM failover target with per-endpoint 60s circuit breaker |
 | `KMM_LLM_FALLBACKS` | Ordered JSON failover list supporting `openai-responses` SSE, `disable_thinking`, `json_mode`, and `timeout` |
@@ -321,6 +335,12 @@ User search → search_notes("BYD 2026Q1 earnings")
 ---
 
 ## Changelog
+
+### v0.5.1 / v0.5.0 (2026-12-22 — Dual-File Illustrated Notes, Batched VLM, Adaptive Multi-Model Routing)
+
+- **Dual-File Notes & Asset Pipeline**: Separated distilled compiled study notes (`<Topic>.md`) from cleaned full-text illustrated original archives (`source.md` + `assets/img_XX.ext` with `0644` permissions and orphan cleanup on re-ingest); excluded `source.md` from `notes_rag` and `knowledge_discovery`.
+- **Inline Media & Smart VLM Selection**: Preserved inline images for X Draft.js `MEDIA`/`media_entities`, WeChat, Zhihu, Juejin, CSDN, GitHub README relative paths, Xiaohongshu, generic HTML (`readability`/`bs4`), and persisted video keyframes; added frame brightness/contrast filtering + context-keyword scoring to choose up to 6 key figures for single-batch VLM diagram extraction + RapidOCR fallback.
+- **Adaptive Multi-Model & Reliability Hardening**: Added task/profile/selection-file adaptive routing (`model_profile`, `model`) across OpenAI Responses, DeepSeek, and SenseNova without lock-in, UTF-8 byte decoding for `text/event-stream` responses, parallel media staging + `fast_mode` pre-analysis, `rclone --transfers/--checkers`, stripped bare X citation URLs, added `kmm_read_note` (`14` MCP tools), `timings` telemetry, `360s` proxy timeout, and synced `plugin.yaml` / `install.sh` / docs to `v0.5.1`.
 
 ### v0.4.1 (2026-12-22 — Multi-Model Failover, CJK FTS5 Bigrams & Hardening)
 

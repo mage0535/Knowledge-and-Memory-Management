@@ -7,13 +7,24 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-blue)](https://www.python.org/)
-[![Version 0.4.1](https://img.shields.io/badge/Version-0.4.1-blue)](plugin.yaml)
+[![Version 0.5.1](https://img.shields.io/badge/Version-0.5.1-blue)](plugin.yaml)
 [![yt-dlp 2026.12](https://img.shields.io/badge/yt--dlp-2026.12-green)](https://github.com/yt-dlp/yt-dlp)
 [![PRs Welcome](https://img.shields.io/badge/PRs-welcome-brightgreen)](https://github.com/mage0535/Knowledge-and-Memory-Management/pulls)
 
 [**English**](README_EN.md) | [**采集管线**](docs/collection-pipeline.md) | [**API 文档**](docs/api-reference.md)
 
 ---
+
+## v0.5.1 / v0.5.0 核心升级亮点
+
+- **双文件知识笔记架构与本地配图归档 (`note_generator.py` + `media_assets.py` + `pipeline.py`)**：
+  - 彻底告别把上万字原文塞进主笔记尾部与丢图问题：主笔记 `<notes_root>/<分类>/<主题名>/<主题名>.md` 只保存经大模型编译提炼的结构化学习笔记（元信息表格、Mermaid 架构图、按小节拆解、`【原文依据】` vs `【延伸扩展】` 严格边界标注、[[本地双向关联]]、行动清单与原位插图）；完整清洗后的带图原文归档于同目录 `source.md`（并由 `[[source|查看完整带图原文存档]]` 互链）。
+  - 文章配图自动经 SSRF 防护下载至 `<主题名>/assets/img_XX.ext`（SHA-256 去重、`>=120px` 过滤图标、复采自动清理孤儿图、`0644` 权限），并在 `source.md` 与主笔记中自动改写为本地相对路径；`notes_rag` 与 `knowledge_discovery` 自动排除 `source.md` 防止检索与双链污染。
+  - **全渠道配图保留与视频关键帧**：覆盖 **X Long Article Draft.js (`MEDIA`/`media_entities`/`cover_media`)、公众号、知乎、掘金、CSDN、GitHub README 相对路径、小红书与通用 HTML**，并支持视频关键帧持久化归档。
+- **批量 VLM 读图 + 自适应多模型调度 (`media_assets.py` + `llm_analyzer.py`)**：
+  - **智能选图与单次批量 VLM**：结合图像亮度/对比度（过滤纯黑/低信息视频帧）与邻近文本关键词加权筛选最多 6 张关键图表，单次多模态请求生成中文图注与架构/参数对比表，支持主线 VLM → 备用 VLM → RapidOCR 多级降级。
+  - **自适应多模型路由（无单一模型锁死）**：支持按任务阶段、`model_profile`（`auto` / `deep` / `fast`）、会话模型选择文件（`KMM_MODEL_SELECTION_FILE`）及 `model` 指定，在 OpenAI Responses (`gpt-6.x`)、DeepSeek、SenseNova 等兼容接口间自动调度与 60s 熔断切换；新增 `text/event-stream` UTF-8 原始字节强制解码防乱码、`deep_note=True` 并发媒体抓取 + `fast_mode` 预分析及全链路耗时 telemetry（`timings`）。
+- **14 个 MCP 工具与回读核验 (`mcp_server.py`)**：新增 `kmm_read_note`（支持本地读取与 `verify_remote=true` 云端回读校验）；`kmm_ingest_link` 与 `POST /v1/ingest` 新增 `download_images`、`vlm_diagrams`、`deep_note`、`save_source_archive`、`model_profile`、`model` 可选参数；`rclone copy` 默认开启并发 `--transfers`/`--checkers`。
 
 ## v0.4.0 核心升级亮点
 
@@ -371,7 +382,7 @@ knowledge-discovery（自动化）
 | `AnySearchClient.extract_detail(url)` | 提取结构化网页/Reddit 内容（返回 `{url, title, content}`） |
 | `AnySearchClient.extract(url)` | 提取清洗后的纯 Markdown 正文 |
 
-### 7. HTTP + MCP 多端共享服务 (v0.4.1)
+### 7. HTTP + MCP 多端共享服务 (v0.5.1)
 
 ```bash
 # 启动带 Bearer Token 鉴权的统一后端服务
@@ -395,6 +406,10 @@ KMM_SERVICE_URL=http://127.0.0.1:18860 KMM_SERVICE_TOKEN_FILE=/path/to/bearer.ke
 | `KMM_EXTRACT_CACHE_TTL` | 管线 URL 抽取结果的内存有界 TTL 缓存秒数 |
 | `KMM_MAX_HEAVY_JOBS` | 视频 ASR / 文档解析等重任务的并发信号量上限（默认 `2`） |
 | `KMM_ASYNC_SYNC` | 设为 `1` 时 `ingest_link` 写盘后异步后台执行云同步，不阻塞请求返回 |
+| `KMM_BROKER_URL` / `KMM_BROKER_API_KEY_ENV` / `KMM_MODEL_SELECTION_FILE` | 多模型 Broker 基址、密钥变量名与活跃模型选择 JSON 文件 |
+| `KMM_VISION_URL` / `KMM_VISION_MODEL` / `KMM_VISION_FALLBACK_URL` / `KMM_VISION_FALLBACK_MODEL` | 批量 VLM 读图主备接口与模型名（单次请求最多 6 张图） |
+| `KMM_RCLONE_TRANSFERS` / `KMM_RCLONE_CHECKERS` | `rclone copy` 并发传输与校验线程数（默认 `6` / `8`） |
+| `KMM_PROXY_TIMEOUT` | MCP stdio 代理等待后端 HTTP 请求超时秒数（默认 `360`） |
 | `KMM_SEARCH_TIMEOUT` | 三层检索并发聚合外层总超时预算秒数（默认 `8`） |
 | `KMM_LLM_FALLBACK_PROVIDER` / `KMM_LLM_FALLBACK_BASE_URL` / `KMM_LLM_FALLBACK_MODEL` / `KMM_LLM_FALLBACK_API_KEY` | 备用 LLM 故障转移通道（含按端点 60s 熔断器） |
 | `KMM_LLM_FALLBACKS` | 多模型有序故障转移 JSON 列表（支持 `openai-responses` SSE、`disable_thinking`、`json_mode`、`timeout`） |
@@ -410,6 +425,12 @@ KMM_SERVICE_URL=http://127.0.0.1:18860 KMM_SERVICE_TOKEN_FILE=/path/to/bearer.ke
 ---
 
 ## 更新日志
+
+### 2026-12-22 (v0.5.1 / v0.5.0 双文件图文笔记本、批量 VLM 读图与自适应多模型调度)
+
+- **双文件结构与本地配图归档**：将精炼学习笔记（`<Topic>/<Topic>.md`）与带图完整原文存档（`<Topic>/source.md` + `<Topic>/assets/img_XX.ext`）解耦，`notes_rag` 与 `knowledge_discovery` 自动忽略 `source.md` 防污染，`finalize_assets_dir` 自动清理复采孤儿图并统一写盘为 `0644`。
+- **全渠道配图保留与智能 VLM 读图**：打通 X Draft.js `MEDIA`/`media_entities`、公众号、知乎、掘金、CSDN、GitHub README 相对图床、小红书与通用 HTML 的行内图片保留及视频关键帧入库；通过帧亮度/对比度过滤暗帧 + 上下文关键词评分筛选最多 6 张核心图表做单次批量 VLM 解析与表格还原（含 RapidOCR 兜底）。
+- **自适应多模型路由与性能提升**：支持按任务复杂度、`model_profile`（`auto`/`deep`/`fast`）、外部 `KMM_MODEL_SELECTION_FILE` 与可选 `model` 动态路由并暴露 `model_fallback_from`；修复无 `charset` 的 SSE `text/event-stream` UTF-8 乱码，并将图片下载+VLM 与引用/精简分析并发执行（搭配 `rclone` 并发传输、`timings` 统计及 `360s` 代理超时），新增 `kmm_read_note` 共 14 个 MCP 工具；更新 `plugin.yaml`、`install.sh` 与全套文档。
 
 ### 2026-12-22 (v0.4.1 多模型高可用、中文 FTS5 双字索引与缓存/连接收敛)
 

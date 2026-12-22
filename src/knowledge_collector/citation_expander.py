@@ -91,7 +91,14 @@ def _fetch_single_citation(candidate: dict[str, Any], *, max_chars_per_ref: int 
         validate_public_url(url, check_dns=False)
         mat = fetch_url_material(url, strategy="auto", budget_seconds=12.0)
         body = (mat.get("content") or "").strip()
-        summary_lines = [ln.strip() for ln in body.splitlines() if ln.strip() and not ln.startswith(("# ", "Author:", "Source:"))]
+        summary_lines = []
+        for raw_ln in body.splitlines():
+            ln = raw_ln.strip()
+            if not ln or ln.startswith(("# ", "Author:", "Source:")):
+                continue
+            ln = re.sub(r"^(?:https?://\S+\s*)+", "", ln).strip()
+            if ln:
+                summary_lines.append(ln)
         summary_text = (" ".join(summary_lines) or body)[:500].replace("\n", " ").strip()
         return {"url": url, "anchor": candidate.get("anchor", ""), "domain": candidate.get("domain", ""), "title": (mat.get("title") or candidate.get("anchor") or url)[:180], "summary": summary_text, "excerpt": body[:max_chars_per_ref], "extractor": mat.get("extractor", "auto"), "ok": bool(body and body != url)}
     except Exception as exc:

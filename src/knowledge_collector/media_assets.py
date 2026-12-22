@@ -11,6 +11,7 @@ import logging
 import os
 from pathlib import Path
 import re
+import shutil
 import tempfile
 import time
 from typing import Any
@@ -76,6 +77,7 @@ def _atomic_write_bytes(path: Path, data: bytes) -> None:
     try:
         with os.fdopen(fd, "wb") as f:
             f.write(data)
+        os.chmod(tmp_path, 0o644)
         os.replace(tmp_path, path)
     except Exception:
         tmp_path.unlink(missing_ok=True)
@@ -87,10 +89,12 @@ def _normalize_entries(image_entries: list[dict[str, Any] | str]) -> list[dict[s
     for raw in image_entries or ():
         item = {"url": raw} if isinstance(raw, str) else dict(raw) if isinstance(raw, dict) else {}
         url = str(item.get("url") or "").strip()
-        if not url or url.startswith("data:") or url in seen:
+        local_src = str(item.get("path") or item.get("local_path") or "").strip()
+        key = url or local_src
+        if not key or url.startswith("data:") or key in seen:
             continue
-        seen.add(url)
-        out.append({"url": url, "caption": str(item.get("caption") or "").strip(), "order": len(out)})
+        seen.add(key)
+        out.append({"url": url, "local_src": local_src, "caption": str(item.get("caption") or "").strip(), "order": len(out)})
     return out
 
 
@@ -105,25 +109,31 @@ def download_article_images(
     timeout: float = 15.0,
     budget_seconds: float = 28.0,
 ) -> list[dict[str, Any]]:
-    """Download validated article images into assets_dir cleanly, deduplicating by SHA-256."""
+    """Download validated article images (or copy local keyframes) into assets_dir cleanly, deduplicating by SHA-256."""
     cap = max(0, min(int(max_images), 25))
     candidates = _normalize_entries(image_entries)[:cap]
     if not candidates:
         return []
 
     def _fetch_one(cand: dict[str, Any]) -> tuple[int, dict[str, Any] | None]:
-        url = cand["url"]
+        url, local_src = cand["url"], cand["local_src"]
         try:
-            validate_public_url(url, check_dns=False)
-            headers = {
-                "User-Agent": DEFAULT_HEADERS["User-Agent"],
-                "Accept": "image/avif,image/webp,image/png,image/jpeg,image/*,*/*;q=0.8",
-                "Referer": _referer_for(source_url, url),
-            }
-            sess = get_pooled_session(force_direct=is_no_proxy_host(url))
-            resp = sess.get(url, headers=headers, timeout=timeout, stream=True)
-            resp.raise_for_status()
-            data = read_limited_bytes(resp, max_bytes=max_bytes)
+            if local_src and not url:
+                p = Path(local_src)
+                if not p.is_file() or p.stat().st_size > max_bytes:
+                    return cand["order"], None
+                data = p.read_bytes()
+            else:
+                validate_public_url(url, check_dns=False)
+                headers = {
+                    "User-Agent": DEFAULT_HEADERS["User-Agent"],
+                    "Accept": "image/avif,image/webp,image/png,image/jpeg,image/*,*/*;q=0.8",
+                    "Referer": _referer_for(source_url, url),
+                }
+                sess = get_pooled_session(force_direct=is_no_proxy_host(url))
+                resp = sess.get(url, headers=headers, timeout=timeout, stream=True)
+                resp.raise_for_status()
+                data = read_limited_bytes(resp, max_bytes=max_bytes)
             info = _sniff_image_info(data)
             if info is None:
                 return cand["order"], None
@@ -131,9 +141,9 @@ def download_article_images(
             if w and h and w < min_dim and h < min_dim:
                 return cand["order"], None
             digest = hashlib.sha256(data).hexdigest()
-            return cand["order"], {"url": url, "caption": cand["caption"], "ext": ext, "width": w, "height": h, "data": data, "sha256": digest}
+            return cand["order"], {"url": url or local_src, "caption": cand["caption"], "ext": ext, "width": w, "height": h, "data": data, "sha256": digest}
         except Exception as exc:
-            logger.debug("Image fetch skipped (%s): %s", url, exc)
+            logger.debug("Image fetch skipped (%s): %s", url or local_src, exc)
             return cand["order"], None
 
     fetched: list[tuple[int, dict[str, Any]]] = []
@@ -211,12 +221,83 @@ def _encode_jpeg_b64(local_path: str, max_side: int = 1024) -> str | None:
         return None
 
 
-def _select_vlm_candidates(downloaded: list[dict[str, Any]], max_diagrams: int) -> list[dict[str, Any]]:
+_DIAGRAM_CONTEXT_HINTS = (
+    "架构", "选型", "对比", "流程", "步骤", "参数", "价格", "避坑", "硬伤",
+    "缺点", "原理", "拓扑", "表格", "拆解", "性能", "benchmark", "architecture",
+    "diagram", "table", "workflow", "comparison",
+)
+_MANAGED_ASSET_RE = re.compile(r"^img_\d+\.(?:jpg|jpeg|png|webp|gif)$", re.IGNORECASE)
+
+
+def finalize_assets_dir(downloaded: list[dict[str, Any]], dest_assets_dir: Path) -> list[dict[str, Any]]:
+    """Move staged assets into dest_assets_dir with 0644 perms and remove stale orphan img_* files."""
+    if not downloaded:
+        return []
+    dest_assets_dir.mkdir(parents=True, exist_ok=True)
+    os.chmod(dest_assets_dir, 0o755)
+    keep_names: set[str] = set()
+    for item in downloaded:
+        src = Path(item["local_path"])
+        fname = Path(item.get("rel_path") or src.name).name
+        keep_names.add(fname)
+        dst = dest_assets_dir / fname
+        if src.resolve() != dst.resolve() and src.exists():
+            _atomic_write_bytes(dst, src.read_bytes())
+            try:
+                src.unlink(missing_ok=True)
+            except OSError:
+                pass
+        elif dst.exists():
+            os.chmod(dst, 0o644)
+        item["local_path"] = str(dst)
+        item["rel_path"] = f"assets/{fname}"
+    for existing in list(dest_assets_dir.iterdir()):
+        if existing.is_file() and _MANAGED_ASSET_RE.match(existing.name) and existing.name not in keep_names:
+            try:
+                existing.unlink(missing_ok=True)
+            except OSError:
+                pass
+    return downloaded
+
+
+def _is_low_info_frame(local_path: str) -> bool:
+    try:
+        from PIL import Image, ImageStat
+
+        with Image.open(local_path) as im:
+            gray = im.convert("L")
+            gray.thumbnail((64, 64))
+            stat = ImageStat.Stat(gray)
+            mean, std = float(stat.mean[0]), float(stat.stddev[0])
+            return std < 10.0 or (mean < 22.0 and std < 25.0)
+    except Exception:
+        return False
+
+
+def _context_keyword_score(item: dict[str, Any], context_text: str) -> int:
+    snippets = [str(item.get("caption") or "")]
+    if context_text:
+        for needle in (str(item.get("original_url") or "").strip(), str(item.get("caption") or "").strip()):
+            if needle and (pos := context_text.find(needle)) != -1:
+                snippets.append(context_text[max(0, pos - 260) : pos + len(needle) + 260])
+                break
+    blob = " ".join(snippets).lower()
+    return sum(1 for kw in _DIAGRAM_CONTEXT_HINTS if kw in blob)
+
+
+def _select_vlm_candidates(downloaded: list[dict[str, Any]], max_diagrams: int, *, context_text: str = "") -> list[dict[str, Any]]:
     if not downloaded or max_diagrams <= 0:
         return []
     large = [d for d in downloaded if max(d.get("width", 0), d.get("height", 0)) >= 400]
     pool = large or list(downloaded)
-    ranked = sorted(pool, key=lambda d: (-(d.get("width", 0) * d.get("height", 0)), d["index"]))[:max_diagrams]
+
+    def _score(d: dict[str, Any]) -> tuple[int, int, int, int, int]:
+        dark = _is_low_info_frame(str(d.get("local_path") or ""))
+        ctx_hits = _context_keyword_score(d, context_text)
+        area_bucket = min(6, (int(d.get("width", 0)) * int(d.get("height", 0))) // 250000)
+        return (1 if dark else 0, 0 if ctx_hits > 0 else 1, -ctx_hits, -area_bucket, int(d["index"]))
+
+    ranked = sorted(pool, key=_score)[:max_diagrams]
     return sorted(ranked, key=lambda d: d["index"])
 
 
@@ -261,11 +342,12 @@ def analyze_diagrams_vlm(
     downloaded: list[dict[str, Any]],
     *,
     title: str = "",
-    max_diagrams: int = 5,
+    max_diagrams: int = 6,
+    context_text: str = "",
     timeout: float = 65.0,
 ) -> list[dict[str, Any]]:
     """Annotate high-information figures using a single batched VLM call, falling back to RapidOCR."""
-    selected = _select_vlm_candidates(downloaded, max(0, min(int(max_diagrams), 6)))
+    selected = _select_vlm_candidates(downloaded, max(0, min(int(max_diagrams), 6)), context_text=context_text)
     if not selected:
         return downloaded
 

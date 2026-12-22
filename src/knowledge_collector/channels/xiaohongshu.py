@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 import re
 from tempfile import TemporaryDirectory
@@ -42,10 +43,13 @@ class XiaohongshuAdapter(ChannelAdapter):
         if not desc and not images:
             blocked = any(m in soup.get_text(" ", strip=True) for m in XHS_BLOCK_MARKERS)
             return fail_content("xiaohongshu", final_url or url_or_id, "xiaohongshu_verification_required" if blocked else "no Xiaohongshu content extracted", title="Xiaohongshu Verification Required" if blocked else title, blocked=blocked)
-        blocks: list[dict[str, Any]] = [{"type": "text", "text": f"# {title}\n" + (f"Author: {author}\n" if author else "") + f"\n{desc}", "order": 0, "source_ref": final_url or url_or_id}]
-        for src in images[:12]:
-            if (ocr := _ocr_image_url(src)):
-                blocks.append({"type": "image", "text": f"Image: {src}\nOCR: {ocr}", "order": len(blocks), "metadata": {"url": src}})
+        img_md = "\n\n".join(f"![配图{i}]({src})" for i, src in enumerate(images[:15], 1))
+        body_txt = f"# {title}\n" + (f"Author: {author}\n" if author else "") + f"\n{desc}" + (f"\n\n{img_md}" if img_md else "")
+        blocks: list[dict[str, Any]] = [{"type": "text", "text": body_txt.strip(), "order": 0, "source_ref": final_url or url_or_id}]
+        if os.environ.get("KMM_XHS_INLINE_OCR") == "1":
+            for src in images[:12]:
+                if (ocr := _ocr_image_url(src)):
+                    blocks.append({"type": "image", "text": f"Image: {src}\nOCR: {ocr}", "order": len(blocks), "metadata": {"url": src}})
         return ChannelContent(source_platform="xiaohongshu", source_url=final_url or url_or_id, title=title[:200], author=author, language="zh", content_blocks=blocks, image_assets=images, extraction_quality="high" if desc else "medium", metadata={"image_count": len(images), "outbound_links": extract_markdown_links(desc)})
 
 
