@@ -5,6 +5,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 import json
 from pathlib import Path
+import re
 import threading
 from typing import Any
 
@@ -116,6 +117,12 @@ class NoteGenerator:
         return {"note_id": note_id, "note_path": str(note_path), "knowledge_path": str(knowledge_path), "domain": domain, "title": title, "analysis": knowledge}
 
 
+def _clean_snippet(raw: Any, limit: int = 160) -> str:
+    """Strip Markdown heading markers and collapse newlines in enrichment snippets."""
+    text = re.sub(r"(?m)^#+\s*", "", str(raw or ""))
+    return re.sub(r"\s+", " ", text).strip()[:limit]
+
+
 def render_obsidian_note(*, title: str, topic: str, category: str, category_confidence: float, category_method: str, source_type: str, source_ref: str, tags: list[str], knowledge: dict[str, Any], references: list[dict[str, Any]], enrichment: dict[str, Any], metadata: dict[str, Any]) -> str:
     fm = {
         "title": title, "topic": topic, "category": category, "category_confidence": category_confidence,
@@ -148,9 +155,9 @@ def render_obsidian_note(*, title: str, topic: str, category: str, category_conf
     lines.extend(["", "## 延伸知识与本地关联"])
     local_rel, web_rel = enrichment.get("local_related") or [], enrichment.get("web_related") or []
     if local_rel:
-        lines.extend(["### 本地知识库关联", *(f"- [[{i['title']}]] ({i.get('source', 'local')}) — {i.get('snippet', '')[:160]}" for i in local_rel)])
+        lines.extend(["### 本地知识库关联", *(f"- [[{i['title']}]] ({i.get('source', 'local')}) — {_clean_snippet(i.get('snippet', ''))}" for i in local_rel)])
     if web_rel:
-        lines.extend(["### 联网背景补充", *(f"- [{i.get('title', i.get('url', ''))}]({i.get('url', '')}) — {i.get('snippet', '')[:160]}" for i in web_rel)])
+        lines.extend(["### 联网背景补充", *(f"- [{i.get('title', i.get('url', ''))}]({i.get('url', '')}) — {_clean_snippet(i.get('snippet', ''))}" for i in web_rel)])
     if not local_rel and not web_rel:
         lines.append("- 暂无额外关联结果。")
     lines.extend(["", "## 待思考问题与行动建议", *(f"- ❓ {q}" for q in knowledge.get("open_questions") or []), *(f"- [ ] {a}" for a in knowledge.get("action_items") or []), *(f"- ⚠ {r}" for r in knowledge.get("risks") or [])])

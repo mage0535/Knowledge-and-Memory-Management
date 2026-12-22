@@ -72,7 +72,8 @@ def test_web_tools_inventory():
 
     assert len(CHANNEL_REGISTRY) == 10
     assert len(ENGINE_REGISTRY) >= 5
-    assert len(TOOLS) == 13
+    assert len(TOOLS) == 14
+    assert "kmm_read_note" in TOOLS
 
 
 def test_web_browser_fetch_class():

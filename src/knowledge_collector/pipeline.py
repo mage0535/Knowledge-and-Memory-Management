@@ -165,8 +165,8 @@ def ingest_link(
 
     sync_status: dict[str, Any] = {"status": "skipped"}
     if remote_target:
-        from cloud_sync import sync_to_cloud
-        target_remote = f"{validate_remote_target(remote_target).rstrip('/')}/{note['category']}/{note['topic']}"
+        from cloud_sync import join_remote_path, sync_to_cloud, verify_remote_file
+        target_remote = join_remote_path(remote_target, note["category"], note["topic"])
         note_dir = str(Path(note["note_path"]).parent)
         if os.environ.get("KMM_ASYNC_SYNC", "").strip() == "1" and sync_remote is None:
             def _bg_sync() -> None:
@@ -181,11 +181,109 @@ def ingest_link(
             sync_status = {"status": "queued", "remote": f"{target_remote}/{note['topic']}.md"}
         else:
             proc = sync_to_cloud(note_dir, target_remote)
-            sync_status = {"status": "ok" if proc.returncode == 0 else "error", "returncode": proc.returncode, "remote": f"{target_remote}/{note['topic']}.md", "stderr": getattr(proc, "stderr", "")[:300]}
+            sync_status = {
+                "status": "ok" if proc.returncode == 0 else "error",
+                "returncode": proc.returncode,
+                "remote": f"{target_remote}/{note['topic']}.md",
+                "stderr": getattr(proc, "stderr", "")[:300],
+            }
+            if proc.returncode == 0:
+                ver = verify_remote_file(target_remote, f"{note['topic']}.md")
+                sync_status["remote_verified"] = bool(ver.get("verified"))
+                if ver.get("size") is not None:
+                    sync_status["remote_size"] = ver["size"]
+                if ver.get("mod_time") is not None:
+                    sync_status["remote_mod_time"] = ver["mod_time"]
+                if ver.get("id") is not None:
+                    sync_status["remote_id"] = ver["id"]
+                if not ver.get("verified") and ver.get("error"):
+                    sync_status["verification_error"] = ver["error"]
+
+    compact_refs = [
+        {"title": r.get("title") or r.get("url", ""), "url": r.get("url", ""), "ok": bool(r.get("ok")), "summary": str(r.get("summary") or "")[:160]}
+        for r in references
+    ]
+    compact_local = [
+        {**item, "snippet": str(item.get("snippet") or "")[:80]}
+        for item in (enrichment.get("local_related") or [])[:3]
+    ]
+    compact_enrichment = {
+        "wikilinks": (enrichment.get("wikilinks") or [])[:5],
+        "local_related": compact_local,
+        "local_related_count": len(enrichment.get("local_related") or []),
+        "web_related_count": len(enrichment.get("web_related") or []),
+    }
+    return {
+        "ok": True,
+        "dry_run": False,
+        "title": note["title"],
+        "category": note["category"],
+        "topic": note["topic"],
+        "note_path": note["note_path"],
+        "knowledge_path": note["knowledge_path"],
+        "sync": sync_status,
+        "content_chars": len(content),
+        "references_count": len(references),
+        "summary": str(knowledge.get("summary") or "")[:600],
+        "extractor": extracted.get("extractor", ""),
+        "cache_hit": cache_hit,
+        "source_kind": source_kind,
+        "category_confidence": note["category_confidence"],
+        "category_method": note["category_method"],
+        "references": compact_refs,
+        "enrichment": compact_enrichment,
+    }
+
+
+def read_note(
+    note_path: str | None = None,
+    *,
+    category: str | None = None,
+    topic: str | None = None,
+    max_chars: int = 4000,
+    verify_remote: bool = True,
+    remote: str | None = None,
+) -> dict[str, Any]:
+    """Read back an archived Markdown note strictly within KMM_NOTES_DIR and optionally verify remote upload."""
+    notes_root = resolve_notes_root().resolve()
+    if note_path is not None and str(note_path).strip():
+        resolved = Path(str(note_path).strip()).expanduser().resolve()
+    elif category and topic:
+        _, resolved = resolve_obsidian_note_path(notes_root, category, topic, config=load_taxonomy())
+    else:
+        raise ValueError("Either note_path or both category and topic are required")
+
+    if not resolved.is_relative_to(notes_root):
+        raise PermissionError(f"Note path is outside KMM_NOTES_DIR: {resolved}")
+    if resolved.suffix.lower() != ".md":
+        raise PermissionError(f"Only Markdown (.md) notes may be read: {resolved.name}")
+    if not resolved.is_file():
+        raise FileNotFoundError(f"Note not found: {resolved}")
+
+    limit = max(200, min(int(max_chars), 12000))
+    text = resolved.read_text(encoding="utf-8", errors="replace")
+    relative_path = resolved.relative_to(notes_root).as_posix()
+    rel_parent = resolved.parent.relative_to(notes_root).as_posix()
+
+    if verify_remote and (rem := (remote if remote is not None else os.environ.get("KMM_SYNC_REMOTE", "").strip())):
+        from cloud_sync import join_remote_path, verify_remote_file
+        remote_dir = join_remote_path(rem, rel_parent)
+        remote_verification = verify_remote_file(remote_dir, resolved.name)
+    else:
+        remote_verification = {
+            "verified": False,
+            "skipped": True,
+            "reason": "verify_remote=false" if not verify_remote else "KMM_SYNC_REMOTE not configured",
+        }
 
     return {
-        "ok": True, "dry_run": False, "cache_hit": cache_hit, "source_kind": source_kind, "extractor": extracted.get("extractor", ""),
-        "title": note["title"], "category": note["category"], "category_confidence": note["category_confidence"], "category_method": note["category_method"],
-        "topic": note["topic"], "note_path": note["note_path"], "knowledge_path": note["knowledge_path"],
-        "references_count": len(references), "references": references, "enrichment": enrichment, "sync": sync_status, "content_chars": len(content),
+        "ok": True,
+        "note_path": str(resolved),
+        "relative_path": relative_path,
+        "size_bytes": resolved.stat().st_size,
+        "line_count": len(text.splitlines()),
+        "total_chars": len(text),
+        "truncated": len(text) > limit,
+        "remote_verification": remote_verification,
+        "content": text[:limit],
     }

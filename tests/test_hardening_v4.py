@@ -392,3 +392,84 @@ def test_search_notes_outer_timeout(monkeypatch, tmp_path: Path):
     hits = mgr.search("Local Hit")
     assert time.monotonic() - t0 < 1.5
     assert hits and hits[0]["title"] == "Local Hit"
+
+
+def test_read_note_containment_and_remote_verification(monkeypatch, tmp_path: Path):
+    import cloud_sync
+    from knowledge_collector.note_generator import generate_note, render_obsidian_note
+    from knowledge_collector.pipeline import read_note
+
+    notes_dir = tmp_path / "notes"
+    monkeypatch.setenv("KMM_NOTES_DIR", str(notes_dir))
+    monkeypatch.setenv("KMM_CATEGORIES", "专业技术,其他")
+    monkeypatch.setenv("KMM_ALLOWED_REMOTE_PREFIXES", "onedrive:Obsidian/学习笔记")
+    monkeypatch.setenv("KMM_SYNC_REMOTE", "onedrive:Obsidian/学习笔记")
+
+    note = generate_note(
+        {
+            "title": "Readback Check https://x.com/user/status/12345",
+            "content": "ESP32-S3 hardware selection guide without leaking https://example.com/path/to/page.html.",
+            "source_ref": "https://x.com/user/status/12345",
+        },
+        layout="obsidian",
+        category="专业技术",
+        enrichment={"local_related": [{"title": "Ref Note", "source": "local_note", "snippet": "## Heading Two\nBody line"}], "wikilinks": ["[[Ref Note]]"]},
+    )
+    md_text = Path(note["note_path"]).read_text(encoding="utf-8")
+    assert "## Heading Two" not in md_text
+    assert "- [[Ref Note]] (local_note) — Heading Two Body line" in md_text
+
+    # URL fragments should not pollute keywords/tags
+    from knowledge_collector.analysis import _keywords
+    kws = _keywords("ESP32 guide https://x.com/0xlangeai/status/2133135007782940765", limit=8)
+    assert not any(bad in kws for bad in ("https", "http", "com", "xlangeai", "status"))
+
+    # Remote readback parsing (match and miss)
+    monkeypatch.setattr(
+        cloud_sync.subprocess,
+        "run",
+        lambda cmd, capture_output=True, text=True, env=None, timeout=20: type(
+            "R", (), {"returncode": 0, "stdout": json.dumps([{"Name": Path(note["note_path"]).name, "Size": 1234, "ModTime": "2026-12-22T13:22:17Z", "IsDir": False, "ID": "abc!1"}]), "stderr": ""}
+        )(),
+    )
+    res = read_note(note["note_path"], verify_remote=True)
+    assert res["ok"] is True
+    assert res["remote_verification"]["verified"] is True
+    assert res["remote_verification"]["size"] == 1234
+    assert "## 核心结论与摘要" in res["content"]
+
+    miss = cloud_sync.verify_remote_file("onedrive:Obsidian/学习笔记/专业技术/Demo", "missing.md")
+    assert miss["verified"] is False
+
+    # Containment blocks outside path & non-.md
+    outside = tmp_path / "outside.md"
+    outside.write_text("secret", encoding="utf-8")
+    with pytest.raises(PermissionError, match="outside KMM_NOTES_DIR"):
+        read_note(str(outside), verify_remote=False)
+    with pytest.raises(PermissionError, match="outside KMM_NOTES_DIR"):
+        read_note(str(notes_dir / "专业技术" / ".." / ".." / "outside.md"), verify_remote=False)
+    with pytest.raises(PermissionError, match="Only Markdown"):
+        read_note(note["knowledge_path"], verify_remote=False)
+
+
+def test_llm_simplified_chinese_prompt_and_mcp_read_note(monkeypatch):
+    from knowledge_collector import llm_analyzer as lm
+    import mcp_server
+
+    captured: list[str] = []
+    monkeypatch.delenv("KMM_OUTPUT_LANGUAGE", raising=False)
+    monkeypatch.setenv("KMM_LLM_PROVIDER", "openai")
+    monkeypatch.setenv("KMM_LLM_API_KEY", "dummy")
+    a = lm.LlmKnowledgeAnalyzer()
+    a.chunk_chars = 40
+
+    def fake_call(prompt: str, timeout=None):
+        captured.append(prompt)
+        return {"summary": "中文摘要", "claims": [{"text": "结论", "evidence": "依据", "confidence": 0.9}]}
+
+    monkeypatch.setattr(a, "_call_llm_json", fake_call)
+    a._llm_analyze({"content": "chunk one body text for prompt test! " * 3}, "article")
+    assert captured and all("Simplified Chinese" in p for p in captured)
+    assert "Analyze this " in captured[-1]
+    assert "kmm_read_note" in mcp_server.TOOLS
+    assert mcp_server.SERVER_INFO["version"] == "0.4.2"

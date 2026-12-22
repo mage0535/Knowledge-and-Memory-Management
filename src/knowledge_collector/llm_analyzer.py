@@ -33,6 +33,19 @@ def _truthy(val: Any) -> bool:
     return str(val or "").strip().lower() in {"1", "true", "yes", "on"}
 
 
+def _output_language_instruction() -> str:
+    lang = os.environ.get("KMM_OUTPUT_LANGUAGE", "zh-CN").strip()
+    low = lang.lower()
+    if not lang or low == "auto":
+        return ""
+    if low.startswith("zh"):
+        return (
+            "Write all natural-language values (summary, claims, concepts, action_items, open_questions, risks) "
+            "in concise Simplified Chinese (keep proper nouns, product/model IDs, code, and URLs verbatim)."
+        )
+    return f"Write all natural-language values in {lang}."
+
+
 @dataclass(frozen=True)
 class LlmTarget:
     provider: str
@@ -269,6 +282,8 @@ class LlmKnowledgeAnalyzer:
         deadline = time.monotonic() + max(5.0, self.budget_seconds, eff_req_timeout + 5.0)
         chunks = self._split_chunks(text)
         source_body = chunks[0]
+        lang_inst = _output_language_instruction()
+        lang_suffix = f" {lang_inst}" if lang_inst else ""
         if len(chunks) > 1:
             part_notes, map_ok, pool = [c[:1500] for c in chunks], 0, ThreadPoolExecutor(max_workers=min(4, len(chunks)))
             try:
@@ -276,7 +291,7 @@ class LlmKnowledgeAnalyzer:
                 for idx, chunk in enumerate(chunks, 1):
                     if (rem := deadline - time.monotonic()) <= 8.0:
                         break
-                    p = f'Summarize part {idx}/{len(chunks)} of this {source_type}. Extract all key claims, technical concepts, entities, and outbound URLs verbatim as JSON:\n{{"summary": "...", "points": ["..."]}}\n\nText:\n{chunk}'
+                    p = f'Summarize part {idx}/{len(chunks)} of this {source_type}.{lang_suffix} Extract all key claims, technical concepts, entities, and outbound URLs verbatim as JSON:\n{{"summary": "...", "points": ["..."]}}\n\nText:\n{chunk}'
                     fmap[pool.submit(self._call_llm_json, p, timeout=min(eff_req_timeout, max(8.0, rem - 5.0)))] = idx - 1
                 try:
                     for fut in as_completed(fmap, timeout=max(1.0, deadline - time.monotonic() - 5.0)):
@@ -295,8 +310,9 @@ class LlmKnowledgeAnalyzer:
             source_body = "\n\n".join(part_notes)[: self.chunk_chars]
 
         cat_inst = f'  "category": "pick strictly one from {list(allowed_categories)}",\n  "category_confidence": 0.0-1.0,\n' if allowed_categories else ""
+        lang_line = f"{lang_inst}\n" if lang_inst else ""
         prompt = (
-            f'Analyze this {source_type} material thoroughly. Return JSON only:\n{{\n  "summary": "3-6 sentence structured executive summary",\n{cat_inst}'
+            f'Analyze this {source_type} material thoroughly. {lang_line}Return JSON only:\n{{\n  "summary": "3-6 sentence structured executive summary",\n{cat_inst}'
             f'  "claims": [{{"text": "core thesis or finding", "evidence": "supporting evidence", "confidence": 0.0-1.0}}],\n'
             f'  "concepts": [{{"name": "concept or entity", "description": "concise explanation"}}],\n'
             f'  "action_items": ["actionable takeaway or next step"],\n  "open_questions": ["open question worth verifying or researching"],\n'

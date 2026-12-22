@@ -13,7 +13,12 @@ from runtime_support import slugify
 
 SCHEMA_VERSION = "kmm.knowledge_object.v1"
 SCHEMA_VERSIONS = [SCHEMA_VERSION]
-STOPWORDS = {"about", "after", "again", "and", "also", "because", "before", "between", "could", "for", "from", "have", "into", "more", "must", "only", "should", "than", "that", "the", "their", "there", "these", "this", "through", "with", "without", "would", "your"}
+STOPWORDS = {
+    "about", "after", "again", "and", "also", "because", "before", "between", "could", "for", "from", "have",
+    "into", "more", "must", "only", "should", "than", "that", "the", "their", "there", "these", "this", "through",
+    "with", "without", "would", "your", "http", "https", "www", "com", "org", "net", "html", "htm", "status",
+    "index", "utm", "amp",
+}
 ACTION_MARKERS = ("todo", "action", "next", "should", "must", "need to", "needs to", "recommended", "建议", "需要", "下一步", "必须")
 RISK_MARKERS = ("risk", "issue", "problem", "fail", "missing", "blocked", "uncertain", "limitation", "风险", "问题", "失败", "缺失", "不确定")
 CLAIM_MARKERS = (" is ", " are ", " was ", " were ", " means ", " enables ", " supports ", " should ", " must ", " can ", "为", "是", "支持", "能够", "可以")
@@ -131,8 +136,9 @@ def _detect_language(text: str) -> str:
 
 
 def _keywords(text: str, limit: int) -> list[str]:
+    cleaned = re.sub(r"https?://\S+", " ", text or "")
     counts: dict[str, int] = {}
-    for tok in re.findall(r"[A-Za-z][A-Za-z0-9_-]{2,}|[\u4e00-\u9fff]{2,}", text.lower()):
+    for tok in re.findall(r"[A-Za-z][A-Za-z0-9_-]{2,}|[\u4e00-\u9fff]{2,}", cleaned.lower()):
         if tok not in STOPWORDS:
             counts[tok] = counts.get(tok, 0) + 1
     return [t for t, _ in sorted(counts.items(), key=lambda x: (-x[1], x[0]))[:limit]]

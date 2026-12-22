@@ -18,12 +18,12 @@ for _p in (REPO, REPO / "src"):
 from cloud_sync import list_cloud_drives
 from knowledge_collector import analyze_material, collect_article, collect_document, collect_video, collect_web
 from knowledge_collector.citation_expander import expand_citations, extract_candidate_citations
-from knowledge_collector.pipeline import ingest_link
+from knowledge_collector.pipeline import ingest_link, read_note
 from knowledge_collector.query_rewrite import preprocess_query
 from knowledge_collector.taxonomy import load_taxonomy
 from notes_rag import create_note, search_notes, sync_notes_to_cloud
 
-SERVER_INFO, SUPPORTED_PROTOCOL_VERSION = {"name": "kmm-mcp", "version": "0.4.1"}, "2024-11-05"
+SERVER_INFO, SUPPORTED_PROTOCOL_VERSION = {"name": "kmm-mcp", "version": "0.4.2"}, "2024-11-05"
 
 
 def _schema(desc: str, props: dict[str, Any] | None = None, req: list[str] | None = None) -> dict[str, Any]:
@@ -58,6 +58,17 @@ TOOLS = {
     "kmm_health": _schema("Get KMM health status including note counts, sync state, and services"),
     "kmm_list_drives": _schema("List configured cloud storage drives"),
     "kmm_sync_notes": _schema("Sync notes to configured cloud remote (enforces KMM_ALLOWED_REMOTE_PREFIXES)", {"remote": {"type": "string"}}),
+    "kmm_read_note": _schema(
+        "Read back an archived Obsidian note from KMM_NOTES_DIR and optionally verify its presence/size on the configured cloud remote (e.g. OneDrive).",
+        {
+            "note_path": {"type": "string"},
+            "category": {"type": "string"},
+            "topic": {"type": "string"},
+            "max_chars": {"type": "integer", "default": 4000},
+            "verify_remote": {"type": "boolean", "default": True},
+            "remote": {"type": "string"},
+        },
+    ),
 }
 
 
@@ -117,6 +128,14 @@ _DISPATCH = {
     "kmm_health": _handle_health,
     "kmm_list_drives": lambda _a: {"drives": list_cloud_drives()},
     "kmm_sync_notes": lambda a: sync_notes_to_cloud(remote=a.get("remote")),
+    "kmm_read_note": lambda a: read_note(
+        a.get("note_path"),
+        category=a.get("category"),
+        topic=a.get("topic"),
+        max_chars=int(a["max_chars"]) if a.get("max_chars") is not None else 4000,
+        verify_remote=bool(a.get("verify_remote", True)),
+        remote=a.get("remote"),
+    ),
 }
 
 
