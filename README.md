@@ -7,7 +7,7 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-blue)](https://www.python.org/)
-[![Version 0.5.1](https://img.shields.io/badge/Version-0.5.1-blue)](plugin.yaml)
+[![Version 0.5.2](https://img.shields.io/badge/Version-0.5.2-blue)](plugin.yaml)
 [![yt-dlp 2026.12](https://img.shields.io/badge/yt--dlp-2026.12-green)](https://github.com/yt-dlp/yt-dlp)
 [![PRs Welcome](https://img.shields.io/badge/PRs-welcome-brightgreen)](https://github.com/mage0535/Knowledge-and-Memory-Management/pulls)
 
@@ -15,7 +15,11 @@
 
 ---
 
-## v0.5.1 / v0.5.0 核心升级亮点
+## v0.5.2 / v0.5.1 / v0.5.0 核心升级亮点
+
+- **X / 社媒代理容错与 `kmm_read_note` 非错误查重 (`channels/x.py` + `web.py` + `mcp_server.py` + `pipeline.py`)**：
+  - `XAdapter` 新增 `_fetch_x_json`（`12s` 首试 → `10s` 新连接重试代理负载均衡器 → 启用环境代理时 `10s` `proxy=""` 直连回退；仅捕获网络超时/连接异常而不吞 `HTTPError`），搭配 `KMM_WEB_BUDGET_SECONDS` 默认 `60s` 与 `http_err + attempts` 完整报错，避免单条慢节点卡顿拖垮整次抓取。
+  - 修复 `read_note(category=..., topic=...)` 缺失 `resolve_obsidian_note_path` 导入问题；`kmm_read_note` 对不存在笔记返回非错误载荷 `{"ok": False, "exists": False, "error": ...}`（目录越权或非法参数仍正常报 MCP 错误），防止 Agent 查重空笔记误触 MCP 连续失败熔断。
 
 - **双文件知识笔记架构与本地配图归档 (`note_generator.py` + `media_assets.py` + `pipeline.py`)**：
   - 彻底告别把上万字原文塞进主笔记尾部与丢图问题：主笔记 `<notes_root>/<分类>/<主题名>/<主题名>.md` 只保存经大模型编译提炼的结构化学习笔记（元信息表格、Mermaid 架构图、按小节拆解、`【原文依据】` vs `【延伸扩展】` 严格边界标注、[[本地双向关联]]、行动清单与原位插图）；完整清洗后的带图原文归档于同目录 `source.md`（并由 `[[source|查看完整带图原文存档]]` 互链）。
@@ -382,7 +386,7 @@ knowledge-discovery（自动化）
 | `AnySearchClient.extract_detail(url)` | 提取结构化网页/Reddit 内容（返回 `{url, title, content}`） |
 | `AnySearchClient.extract(url)` | 提取清洗后的纯 Markdown 正文 |
 
-### 7. HTTP + MCP 多端共享服务 (v0.5.1)
+### 7. HTTP + MCP 多端共享服务 (v0.5.2)
 
 ```bash
 # 启动带 Bearer Token 鉴权的统一后端服务
@@ -409,6 +413,7 @@ KMM_SERVICE_URL=http://127.0.0.1:18860 KMM_SERVICE_TOKEN_FILE=/path/to/bearer.ke
 | `KMM_BROKER_URL` / `KMM_BROKER_API_KEY_ENV` / `KMM_MODEL_SELECTION_FILE` | 多模型 Broker 基址、密钥变量名与活跃模型选择 JSON 文件 |
 | `KMM_VISION_URL` / `KMM_VISION_MODEL` / `KMM_VISION_FALLBACK_URL` / `KMM_VISION_FALLBACK_MODEL` | 批量 VLM 读图主备接口与模型名（单次请求最多 6 张图） |
 | `KMM_RCLONE_TRANSFERS` / `KMM_RCLONE_CHECKERS` | `rclone copy` 并发传输与校验线程数（默认 `6` / `8`） |
+| `KMM_WEB_BUDGET_SECONDS` | 网页采集单 URL 总预算秒数（默认 `60`，配合 `XAdapter` 代理重试与直连回退） |
 | `KMM_PROXY_TIMEOUT` | MCP stdio 代理等待后端 HTTP 请求超时秒数（默认 `360`） |
 | `KMM_SEARCH_TIMEOUT` | 三层检索并发聚合外层总超时预算秒数（默认 `8`） |
 | `KMM_LLM_FALLBACK_PROVIDER` / `KMM_LLM_FALLBACK_BASE_URL` / `KMM_LLM_FALLBACK_MODEL` / `KMM_LLM_FALLBACK_API_KEY` | 备用 LLM 故障转移通道（含按端点 60s 熔断器） |
@@ -425,6 +430,11 @@ KMM_SERVICE_URL=http://127.0.0.1:18860 KMM_SERVICE_TOKEN_FILE=/path/to/bearer.ke
 ---
 
 ## 更新日志
+
+### 2026-12-22 (v0.5.2 可靠性热修复：kmm_read_note 与 X 代理容错)
+
+- **`kmm_read_note` 修复与查重免熔断 (`pipeline.py` + `mcp_server.py`)**：补齐 `resolve_obsidian_note_path` 导入修复按 `category`/`topic` 回读时的 `NameError`，正常响应新增 `"exists": True`；MCP 包装层 `_handle_read_note` 仅捕获 `FileNotFoundError` 返回 `{"ok": False, "exists": False, "error": ...}`（`isError=False`），避免查重不存在的笔记误触客户端熔断（越权或非法参数仍保持 `isError=True`）。
+- **`XAdapter` 代理重试/直连回退与网页预算收敛 (`channels/x.py` + `web.py`)**：新增 `_fetch_x_json`（`12s` 首试 → `10s` 新连接重试 → 环境代理开启时 `10s` `proxy=""` 直连回退），将默认 `KMM_WEB_BUDGET_SECONDS` 由 `45s` 提升至 `60s`，并在失败异常同时保留 `http_err` 与 `attempts`；通过 `162` 项测试、安全扫描与 `plugin.yaml` / `install.sh` / 文档版本对齐。
 
 ### 2026-12-22 (v0.5.1 / v0.5.0 双文件图文笔记本、批量 VLM 读图与自适应多模型调度)
 

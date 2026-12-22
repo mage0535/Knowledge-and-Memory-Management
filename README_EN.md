@@ -9,7 +9,7 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-blue)](https://www.python.org/)
-[![Version 0.5.1](https://img.shields.io/badge/Version-0.5.1-blue)](plugin.yaml)
+[![Version 0.5.2](https://img.shields.io/badge/Version-0.5.2-blue)](plugin.yaml)
 [![yt-dlp 2026.12](https://img.shields.io/badge/yt--dlp-2026.12-green)](https://github.com/yt-dlp/yt-dlp)
 [![PRs Welcome](https://img.shields.io/badge/PRs-welcome-brightgreen)](https://github.com/mage0535/Knowledge-and-Memory-Management/pulls)
 
@@ -17,7 +17,11 @@
 
 ---
 
-## What's New in v0.5.1 / v0.5.0
+## What's New in v0.5.2 / v0.5.1 / v0.5.0
+
+- **Resilient `kmm_read_note` & X Proxy Failover (`channels/x.py` + `web.py` + `mcp_server.py` + `pipeline.py`)**:
+  - `XAdapter` uses `_fetch_x_json` (`12s` initial try -> `10s` fresh-socket retry -> `10s` direct `proxy=""` fallback when env proxy is set, catching only retryable network/timeout exceptions), paired with `KMM_WEB_BUDGET_SECONDS=60` default and full `attempts` error diagnostics.
+  - Fixed `read_note(category=..., topic=...)` missing `resolve_obsidian_note_path` import and added `"exists": True`; `kmm_read_note` maps `FileNotFoundError` to non-error `{"ok": False, "exists": False, "error": ...}` (`isError=False`) so existence checks do not trip agent MCP circuit breakers while path containment/validation errors still fail closed.
 
 - **Dual-File Obsidian Notes & Local Asset Archiving (`note_generator.py` + `media_assets.py` + `pipeline.py`)**:
   - Splits every Obsidian note cleanly into a distilled study note (`<notes_root>/<Category>/<Topic>/<Topic>.md` with executive summary table, Mermaid architecture diagram, structured deep breakdown, explicit `【原文依据】` vs. `【延伸扩展】` provenance tags, `[[wikilinks]]`, and embedded diagrams) and a complete illustrated original archive (`source.md` + `assets/img_XX.ext`) linked via `[[source|...]]`.
@@ -222,7 +226,7 @@ Runs automatically every Sunday. Manual trigger:
 python3 knowledge_discovery.py
 ```
 
-### HTTP + MCP Shared Service (v0.5.1)
+### HTTP + MCP Shared Service (v0.5.2)
 
 ```bash
 # Start unified backend service with Bearer Token authentication
@@ -249,6 +253,7 @@ KMM_SERVICE_URL=http://127.0.0.1:18860 KMM_SERVICE_TOKEN_FILE=/path/to/bearer.ke
 | `KMM_BROKER_URL` / `KMM_BROKER_API_KEY_ENV` / `KMM_MODEL_SELECTION_FILE` | Multi-model broker base URL, key env var name, and dynamic active-model selection JSON path |
 | `KMM_VISION_URL` / `KMM_VISION_MODEL` / `KMM_VISION_FALLBACK_URL` / `KMM_VISION_FALLBACK_MODEL` | Primary & fallback batched VLM endpoints and model IDs (up to 6 figures per call) |
 | `KMM_RCLONE_TRANSFERS` / `KMM_RCLONE_CHECKERS` | Concurrency flags for `rclone copy` (`--transfers` / `--checkers`, defaults `6` / `8`) |
+| `KMM_WEB_BUDGET_SECONDS` | Per-URL web extraction budget in seconds (default `60`, paired with `XAdapter` retry & direct fallback) |
 | `KMM_PROXY_TIMEOUT` | MCP stdio proxy request timeout in seconds (default `360`) |
 | `KMM_SEARCH_TIMEOUT` | Outer concurrency budget (seconds) for multi-layer `search_notes` aggregation (default `8`) |
 | `KMM_LLM_FALLBACK_PROVIDER` / `KMM_LLM_FALLBACK_BASE_URL` / `KMM_LLM_FALLBACK_MODEL` / `KMM_LLM_FALLBACK_API_KEY` | Secondary LLM failover target with per-endpoint 60s circuit breaker |
@@ -335,6 +340,11 @@ User search → search_notes("BYD 2026Q1 earnings")
 ---
 
 ## Changelog
+
+### v0.5.2 (2026-12-22 — Reliability Hotfix: kmm_read_note & X Proxy Fallback)
+
+- **`kmm_read_note` Fix & Circuit-Breaker Protection (`pipeline.py`, `mcp_server.py`)**: Imported missing `resolve_obsidian_note_path` for `category`/`topic` lookups and added `"exists": True`; updated MCP `_handle_read_note` to return non-error `{"ok": False, "exists": False, "error": ...}` on `FileNotFoundError` while keeping `PermissionError`/`ValueError` as MCP errors.
+- **`XAdapter` Proxy Retry / Direct Fallback & Budget Hardening (`channels/x.py`, `web.py`)**: Added `_fetch_x_json` (`12s` -> `10s` socket retry -> `10s` `proxy=""` direct fallback under env proxies), raised default `KMM_WEB_BUDGET_SECONDS` to `60s`, preserved `http_err + attempts` on extraction failure, and aligned `plugin.yaml`, `install.sh`, docs, and tests (`162 passed`).
 
 ### v0.5.1 / v0.5.0 (2026-12-22 — Dual-File Illustrated Notes, Batched VLM, Adaptive Multi-Model Routing)
 

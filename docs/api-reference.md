@@ -1,8 +1,8 @@
 # KMM API Reference
 
-Version 0.5.1
+Version 0.5.2
 
-## Unified Pipeline, Dual-File Notes, Multi-Model Routing & Indexing (v0.5.1)
+## Unified Pipeline, Dual-File Notes, Multi-Model Routing & Indexing (v0.5.2)
 
 ### Multi-Model Adaptive Routing & Protocol Modes (`knowledge_collector.llm_analyzer`)
 
@@ -12,7 +12,11 @@ Version 0.5.1
 
 ### `ingest_link(url_or_path, *, ..., download_images=True, vlm_diagrams=True, deep_note=True, save_source_archive=True, model_profile="auto", model=None) -> dict`
 
-End-to-end link/video/document ingestion: bounded URL extraction cache -> concurrent depth-1 citation expansion, `fast_mode` pre-analysis, local KB enrichment (excluding self & `source.md`), and staged media download + batched VLM -> deep Obsidian note compilation (`<notes_root>/<category>/<topic>/<topic>.md` + `<topic>/source.md` + `assets/`) -> allowlisted `rclone` sync (`--transfers`/`--checkers`) + stage `timings` telemetry.
+End-to-end link/video/document ingestion: bounded URL extraction cache -> concurrent depth-1 citation expansion, `fast_mode` pre-analysis, local KB enrichment (excluding self & `source.md`), and staged media download + batched VLM -> deep Obsidian note compilation (`<notes_root>/<category>/<topic>/<topic>.md` + `<topic>/source.md` + `assets/`) -> allowlisted `rclone` sync (`--transfers`/`--checkers`) + stage `timings` telemetry. Web extraction uses `KMM_WEB_BUDGET_SECONDS` (default `60`), preserves full `attempts` context on failure, and `XAdapter` performs a `12s` -> `10s` retry -> `10s` direct `proxy=""` fallback when env proxy nodes stall.
+
+### `read_note(note_path=None, *, category=None, topic=None, max_chars=4000, verify_remote=True, remote=None) -> dict`
+
+Strict `KMM_NOTES_DIR`-contained readback of compiled Markdown notes (`<category>/<topic>/<topic>.md` or direct `note_path`) with optional remote `rclone` size verification (`"ok": True, "exists": True`). In `mcp_server.py`, `kmm_read_note` translates missing files (`FileNotFoundError`) into non-error `{"ok": False, "exists": False, "error": ...}` (`isError=False`) while preserving `isError=True` for containment (`PermissionError`) and invalid argument (`ValueError`) errors.
 
 ### `LocalNotesIndex` & `notes_rag.index`
 
@@ -25,7 +29,7 @@ End-to-end link/video/document ingestion: bounded URL extraction cache -> concur
 
 - `validate_public_url(url, *, check_dns=True) -> str`: Rejects non-HTTP(S) schemes, loopback/private/CGNAT/link-local/metadata IPs, and SSRF redirects (enforced across manual 7-hop redirect loops; bypasses DNS lookup only when explicit env proxies are active while still blocking literal private IPs/hostnames). Set `KMM_ALLOW_PRIVATE_URLS=1` only for local tests.
 - `validate_local_path_for_context(path) -> Path`: Under HTTP service requests (`http_request_context(True)`), blocks local file reads outside `KMM_ALLOWED_LOCAL_ROOTS` with `PermissionError`.
-- `src/http_service.py`: Fail-closed Bearer token enforcement (`KMM_SERVICE_TOKEN` or `KMM_SERVICE_TOKEN_FILE`); `GET /health` returns `401` unauthenticated and `200` (`version: "0.5.1"`) when authorized; `POST /v1/ingest` maps SSRF `ValueError` -> `400`, disallowed local path `PermissionError` -> `403`, and valid requests -> `200`.
+- `src/http_service.py`: Fail-closed Bearer token enforcement (`KMM_SERVICE_TOKEN` or `KMM_SERVICE_TOKEN_FILE`); `GET /health` returns `401` unauthenticated and `200` (`version: "0.5.2"`) when authorized; `POST /v1/ingest` maps SSRF `ValueError` -> `400`, disallowed local path `PermissionError` -> `403`, and valid requests -> `200`.
 
 ### Unified CLI (`scripts/kmm_cli.py` / `src/kmm_cli.py`)
 
@@ -381,7 +385,7 @@ Tool names (14 tools):
 
 ```bash
 python3 -m compileall -q src scripts tests
-pytest -q                          # 160+ passed (v0.5.1)
+pytest -q                          # 162 passed (v0.5.2)
 python3 scripts/kmm_e2e_smoke.py   # end-to-end validation
 python3 scripts/sensitive_scan.py  # privacy scan
 ```

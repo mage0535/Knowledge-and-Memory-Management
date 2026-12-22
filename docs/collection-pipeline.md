@@ -1,10 +1,11 @@
-# 知识采集管线 — 全工具清单 (v0.5.1)
+# 知识采集管线 — 全工具清单 (v0.5.2)
 
 ## 总览
 
 本插件集成了 KMM 公开运行时中的全模态采集、图文归档与 VLM 图表解析、自适应多模型深度笔记编译、引用展开与安全云同步工具链。
 
-**最新更新 (2026-12-22, v0.5.1 / v0.5.0 双文件图文笔记本、批量 VLM 读图与自适应多模型调度)：**
+**最新更新 (2026-12-22, v0.5.2 可靠性热修复 & v0.5.1/v0.5.0 双文件图文与多模型调度)：**
+- **`v0.5.2` 代理容错与查重免熔断 (`channels/x.py` / `web.py` / `pipeline.py` / `mcp_server.py`)**：`XAdapter` 新增 `_fetch_x_json`（`12s` 首试 → `10s` 新连接重试 → 环境代理开启时 `10s` `proxy=""` 直连回退），默认 `KMM_WEB_BUDGET_SECONDS` 提升至 `60s` 并保留 `http_err + attempts` 完整诊断；修复 `read_note(category, topic)` 缺 `resolve_obsidian_note_path` 导入问题，且 `kmm_read_note` 在笔记不存在时返回非错误 JSON（`ok: false, exists: false`）防止误触 MCP 熔断。
 - **双文件分离归档与配图本地化 (`note_generator.py` / `media_assets.py` / `pipeline.py`)**：主笔记 `<分类>/<主题名>/<主题名>.md` 专注精炼知识结构与扩展，完整带图原文入库 `source.md` 并通过 `[[source|...]]` 互链；`assets/img_XX.ext` 自动下载去重并清理重采孤儿文件（`0644` 权限），`notes_rag` 与 `knowledge_discovery` 自动排除 `source.md`。
 - **智能 VLM 选图 + 全渠道配图保留**：过滤纯黑/低对比度视频暗帧并按邻近关键词加权挑选最多 6 张图表做单次批量 VLM 提取（含 RapidOCR 兜底）；覆盖 X Draft.js `MEDIA`/`media_entities`、公众号、知乎、掘金、CSDN、GitHub README 相对路径、小红书、通用 HTML 与视频关键帧。
 - **自适应多模型路由与并发性能**：基于任务阶段、`model_profile`（`auto`/`deep`/`fast`）、`KMM_MODEL_SELECTION_FILE` 与可选 `model` 在多提供商之间动态切换与 60s 熔断容灾；修复 `text/event-stream` UTF-8 字节解码，支持媒体下载+VLM 与预分析并发、`rclone --transfers/--checkers` 与 `timings` 遥测，并扩充 `kmm_read_note`（共 14 个 MCP 工具，`360s` 代理超时）。
