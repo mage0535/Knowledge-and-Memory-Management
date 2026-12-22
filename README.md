@@ -47,35 +47,45 @@
 ## 架构总览
 
 ```
-采集层（40+ 工具）  →  分析层（AI 处理）  →  存储层（三层记忆）
-   │                        │                       │
-   ├─ 网页引擎(9)           ├─ 笔记自动生成        ├─ Hot(Memory tool)
-   ├─ 视频引擎(12)          ├─ 知识图谱提取        ├─ Warm(Hindsight, 10K节点)
-   ├─ 文章/内容(10)         ├─ NLI 事实核查        └─ Cold(gbrain, 11K页)
-   ├─ 文档/OCR(10)          ├─ 知识发现与召回
-   ├─ 知识检索/分析(7)      └─ 书籍自动精炼
-   └─ 知识管理(4)
-                                            ┌─ OneDrive / Google Drive
-                                            ├─ 阿里云盘 / 百度网盘
-              云盘同步层（rclone, 12+ 驱动）──┼─ Dropbox / Mega / pCloud
-                                            ├─ WebDAV / S3 / 天翼云
-                                            └─ 更多 rclone 支持的所有驱动
+输入源（网页 / 10 大社媒与文章渠道 / 5 大视频平台 / PDF·Office·图片）
+   │
+   ▼
+[1] 采集层 (channels/* + web.py + video.py + document.py)
+   ├─ 渠道适配器：X/Twitter(含长文 Draft.js)、GitHub、知乎、掘金、arXiv、微信、Reddit(无Cookie)、HN、CSDN、小红书
+   ├─ 知识视频：YouTube / B站 / 抖音(无Cookie H5) / TikTok / 快手（代理分流 + 字幕 + faster-whisper ASR + 关键帧）
+   └─ 网页/文档：trafilatura / readability / Scrapling / curl_cffi / r.jina.ai / MarkItDown / Docling / OCR
+   │
+   ▼
+[2] 并行增强、配图与编译层 (pipeline.py + media_assets.py + llm_analyzer.py)
+   ├─ 并行预处理：depth-1 引用展开 (citation_expander) + 本地/AnySearch 延伸 + fast_mode 预分析
+   ├─ 配图与 VLM：SSRF 校验下载至 assets/ (0644/去重/清孤儿) → 亮度对比度与关键词筛选 ≤6 图 → 批量 VLM/OCR
+   └─ 自适应编译：auto / deep / fast 路由 (OpenAI Responses / DeepSeek / SenseNova)，60s 熔断切换 + 【原文依据/延伸扩展】
+   │
+   ▼
+[3] 双文件 Obsidian 归档 + 增量索引 + 云同步 (note_generator.py + notes_rag/ + cloud_sync/)
+   ├─ <notes_root>/<分类>/<主题>/<主题>.md        ← 精炼学习笔记（含 Mermaid 图、图注表、[[wikilinks]]）
+   ├─ <notes_root>/<分类>/<主题>/source.md          ← 完整带图原文存档（notes_rag & 知识发现自动跳过）
+   ├─ <notes_root>/<分类>/<主题>/assets/img_*     ← 本地配图 / 视频关键帧（相对路径引用）
+   ├─ <notes_root>/../.kmm_fts.sqlite3             ← 外置 SQLite WAL + 中文 2-gram FTS5（云盘不误同步）
+   └─ rclone 云盘同步（12+ 驱动，并发 --transfers/--checkers） + 可选 Hindsight / gbrain 三层召回
+   │
+   ▼
+[4] 开放接入层：14 MCP 工具 (src/mcp_server.py + scripts/kmm_mcp_proxy.py) · Bearer HTTP (src/http_service.py) · 统一 CLI (scripts/kmm_cli.py)
 ```
 
 ---
 
 ## 模块组成
 
-| 模块 | 目录 | 功能 |
+| 模块 | 路径 | 功能 |
 |------|------|------|
-| **知识采集器** | `src/knowledge_collector/` | 9 个子模块覆盖网页/视频/文章/文档/分析/笔记生成/知识精炼/知识管理 |
-| **笔记 RAG** | `src/notes_rag/` | 语义搜索、向量检索、三层上下文召回 |
-| **云盘同步** | `src/cloud_sync/` | rclone 统一驱动，12+ 云盘双向同步 |
-| **文档采集** | `src/knowledge_collector/document.py` | MarkItDown 统一文档转换 + KMM 文档采集包装 |
-| **知识增广** | `src/knowledge_augmentation/` | 本地笔记优先 + AnySearch 全网回落 |
-| **采集管线** | `docs/collection-pipeline.md` | **40+ 工具**详细说明和链路图 |
-| **工具版本** | `docs/tool-versions.md` | 已验证工具链版本表 |
-| **快速开始** | `docs/quick-start.md` | 安装和第一个采集 |
+| **知识采集与编译管线** | `src/knowledge_collector/` | 覆盖 `pipeline.py`、`media_assets.py`、`llm_analyzer.py`、`note_generator.py`、`citation_expander.py`、`knowledge_enricher.py`、`taxonomy.py`、`web.py`、`video.py`、`document.py`、`scene_detector.py` 与 `channels/` |
+| **笔记 RAG 与 FTS5** | `src/notes_rag/` | 外置 WAL + 中文 2-gram FTS5 索引（`index.py`）、三层上下文召回、`source.md` 自动过滤 |
+| **MCP 与 HTTP 服务** | `src/mcp_server.py` / `src/http_service.py` / `scripts/kmm_mcp_proxy.py` | 14 个 MCP 工具（含 `kmm_read_note`）、Fail-Closed Bearer 鉴权与零依赖 stdio 代理 |
+| **云盘同步** | `src/cloud_sync/` | `rclone` 统一驱动（12+ 云盘并发同步与远端回读校验 `verify_remote_file`） |
+| **知识增广** | `src/knowledge_augmentation/` | 本地笔记优先 + AnySearch 垂直搜索 / 网页抽取回落 |
+| **统一 CLI 与运维脚本** | `src/kmm_cli.py` / `scripts/` | `kmm_cli.py`（10 子命令收口）、`knowledge_discovery.py`、`book_to_skill.py`、`nightly_maintenance.py` |
+| **详细文档** | `docs/` | [API 文档](docs/api-reference.md)、[采集管线](docs/collection-pipeline.md)、[云同步](docs/cloud-sync.md)、[快速开始](docs/quick-start.md)、[版本表](docs/tool-versions.md) |
 
 ---
 
@@ -125,7 +135,7 @@
 | **Magic-PDF** | ⭐⭐⭐⭐ | PDF → Markdown 转换 |
 | **MinerU** | ⭐⭐⭐⭐ | 文档内容智能提取 |
 | **PaddleOCR** | ⭐⭐⭐⭐ | 70k⭐ 百度开源高精度 OCR |
-| **book_cache_manager** | ⭐⭐⭐⭐ | 710+书索引+按需缓存+自动精炼 |
+| **book_cache_manager** | ⭐⭐⭐⭐ | 书籍索引 + 按需缓存 + 自动精炼 |
 
 ### 📝 文章/社交渠道（10 适配器）
 
@@ -187,27 +197,50 @@ bash install.sh
 
 ## 使用指南
 
-### 1. 快速采集
+### 1. 一键采集与双文件归档 (`ingest_link` + `read_note`)
+
+```text
+<notes_root>/../.kmm_fts.sqlite3                 # 外置 SQLite WAL + 中文 2-gram FTS5（脱离云同步目录）
+<notes_root>/<分类>/<主题名称>/
+├── <主题名称>.md                                # 结构化精炼笔记（摘要、Mermaid 图、VLM 图表、双向链接）
+├── source.md                                    # 清洗后的完整带图原文存档（不参与 RAG / 发现检索）
+├── <主题名称>.knowledge.json                    # 结构化知识点与元数据（claims / keywords / references）
+└── assets/
+    ├── img_01.jpg ...                           # 本地化文章配图 / 视频关键帧（0644，相对路径引用）
+```
+
+```python
+from knowledge_collector import ingest_link, read_note
+
+# 1) 全链路采集网页 / X 长文 / 公众号 / 知乎 / GitHub / 视频（含配图下载、批量 VLM 与云同步）
+res = ingest_link(
+    "https://example.com/article",
+    model_profile="auto",          # auto / deep / fast
+    deep_note=True,
+    save_source_archive=True,
+    sync_remote="onedrive:Obsidian/学习笔记",
+)
+print(res["category"], res["note_path"], res["timings"])
+
+# 2) 本地读取 + 可选云端回读校验
+verified = read_note(res["note_path"], verify_remote=True)
+print(verified["exists"], verified["remote_verification"]["verified"])
+```
 
 ```bash
-# 采集网页，自动提取重点并生成笔记
+# 按分类快速提取网页 / 微信公众号文章（同样走对应渠道适配器）
 python3 -c "
 from knowledge_collector import collect_web
-result = collect_web('https://example.com/article')
-print(f'笔记已生成: {result.note_path}')
-print(f'gbrain 页面: {result.gbrain_slug}')
+result = collect_web('https://mp.weixin.qq.com/s/xxx')
+print(result.title, result.note_path)
 "
 
-# 采集视频（自动字幕+OCR+ASR）
+# 单独采集视频（自动字幕 + 关键帧 OCR + faster-whisper ASR）
 python3 -c "
 from knowledge_collector import collect_video
 result = collect_video('https://www.youtube.com/watch?v=xxx')
-print(f'字幕已提取: {len(result.subtitles)} 条')
-print(f'关键帧截图: {result.frames}')
+print(len(result.subtitles), result.metadata)
 "
-
-# 采集微信公众号文章
-python3 $AGENT_HOME/scripts/network_doc_intake.py "https://mp.weixin.qq.com/s/xxx"
 ```
 
 ### 2. 文档智能分析
@@ -324,16 +357,15 @@ print(r['source'], '-', len(r['results']), '条结果')
   └──────────── 下次采集先去重 ────────────────┘
 ```
 
-### 自动化调度（10 cron 体系）
+### 自动化调度（核心维护与同步脚本）
 
-| 调度 | 模块 | 频率 |
-|------|------|------|
-| 凌晨维护(含知识发现) | nightly_maintenance.py | 每日 03:30 |
-| OneDrive 双向同步 | onedrive_bidirectional_sync.sh | 每 4 小时 |
-| 知识图谱孤页修复 | `kmm_cli.py gbrain-orphans` | 每日 03:30 |
-| 书籍缓存清理 | book_cache_cleanup.sh | 每周日 03:30 |
-| 知识图谱压缩 | `kmm_cli.py gbrain-compact` | 每周日 03:30 |
-| 渠道内容总管线 | channel_publish.sh | 每日 13 次 |
+| 调度 | 脚本 / 命令 | 频率 |
+|------|-------------|------|
+| 凌晨维护（含知识发现与三层召回） | `scripts/nightly_maintenance.py` | 每日 03:30 |
+| OneDrive 双向增量同步 | `scripts/onedrive_bidirectional_sync.sh` | 每 4 小时 |
+| 新笔记扫描入图谱（自动忽略 `source.md`） | `scripts/knowledge_discovery.py` | 按需 / 每周 |
+| 知识图谱孤页修复 | `scripts/kmm_cli.py gbrain-orphans` | 每日 03:30 |
+| 知识图谱压缩与书籍精炼缓存 | `scripts/kmm_cli.py gbrain-compact` / `scripts/book_cache_manager.py` | 每周 / 按需 |
 
 ### Skill 链路
 
@@ -355,7 +387,8 @@ knowledge-discovery（自动化）
 
 | 函数 | 功能 |
 |------|------|
-| `ingest_link(url_or_path, ...)` | 统一全模态采集、引用展开、延伸、封闭分类归档与可选云同步 |
+| `ingest_link(url_or_path, ...)` | 统一全模态采集、引用展开、延伸、配图 VLM、双文件归档与可选云同步 |
+| `read_note(note_path, *, category, topic, ...)` | 在 `KMM_NOTES_DIR` 白名单内回读笔记并可选校验云端（MCP `kmm_read_note`） |
 | `collect_web(url)` | 采集网页内容并入库 |
 | `collect_video(url)` | 采集视频内容（OCR+ASR） |
 | `collect_article(source, keyword)` | 采集文章内容 |
@@ -399,6 +432,11 @@ python3 src/http_service.py
 KMM_SERVICE_URL=http://127.0.0.1:18860 KMM_SERVICE_TOKEN_FILE=/path/to/bearer.key \
   python3 scripts/kmm_mcp_proxy.py
 ```
+
+**已暴露 14 个标准 MCP 工具（`src/mcp_server.py`）：**
+- 采集与回读：`kmm_ingest_link`、`kmm_read_note`、`kmm_collect_web`、`kmm_collect_video`、`kmm_collect_article`、`kmm_collect_document`
+- 检索与延伸：`kmm_search`、`kmm_expand_citations`、`kmm_analyze`
+- 笔记、分类与云盘：`kmm_create_note`、`kmm_list_categories`、`kmm_list_drives`、`kmm_sync_notes`、`kmm_health`
 
 ### 8. 常用环境变量参考
 

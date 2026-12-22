@@ -15,6 +15,8 @@
 
 [**中文文档**](README.md) | [**Collection Pipeline**](docs/collection-pipeline.md) | [**API Reference**](docs/api-reference.md)
 
+</div>
+
 ---
 
 ## What's New in v0.5.2 / v0.5.1 / v0.5.0
@@ -41,42 +43,50 @@
 - **~49% LOC Consolidation & Unified CLI (`scripts/kmm_cli.py`)**: Reduced `src/` + `scripts/` from `13,008` LOC (67 `.py` files) to `6,678` LOC (52 `.py` files, `-48.7%`) while keeping 100% of channels, 5-platform video support, and 13 MCP tools intact; consolidated 10 standalone operational scripts into `scripts/kmm_cli.py` (`141 passed` + `kmm_e2e_smoke.py` `ok: true`).
 - **Unified Multimodal Ingestion (`ingest_link`)**: Single entry point for web, 10 social/article adapters (**X/Twitter incl. X Long Articles, GitHub, Zhihu JSON APIs, Juejin, arXiv, cookie-less Reddit via AnySearch + Arctic Shift/PullPush, Hacker News, WeChat, CSDN, Xiaohongshu**), 5 video platforms (**YouTube, Bilibili, Douyin cookie-less `iesdouyin.com` H5, TikTok, Kuaishou** with proxy split, `faster-whisper` ASR & RapidOCR), depth-1 citations, local `[[wikilinks]]`, and closed-set `<notes_root>/<Category>/<Topic>/<Topic>.md` archiving.
 
-</div>
-
 ---
 
 ## Architecture Overview
 
 ```
-Collection Layer (40+ tools)  →  Analysis Layer (AI)  →  Storage Layer (3-tier memory)
-   │                              │                       │
-   ├─ Web engines (9)             ├─ Auto note generation  ├─ Hot (Memory tool)
-   ├─ Video engines (12)          ├─ Knowledge graph       ├─ Warm (Hindsight, 10K nodes)
-   ├─ Articles/Content (10)       ├─ NLI fact checking     └─ Cold (gbrain, 11K pages)
-   ├─ Documents/OCR (10)          ├─ Knowledge discovery
-   ├─ Knowledge analysis (7)      └─ Book auto-refinement
-   └─ Knowledge management (4)
-                                             ┌─ OneDrive / Google Drive
-                                             ├─ Alibaba Cloud Drive / Baidu Netdisk
-              Cloud Sync (rclone, 12+ drivers)──┼─ Dropbox / Mega / pCloud
-                                             ├─ WebDAV / S3 / Tianyi Cloud
-                                             └─ More (all rclone-supported drivers)
+Inputs (Web · 10 Social/Article Channels · 5 Video Platforms · PDF/Office/Images)
+   │
+   ▼
+[1] Collection Layer (channels/* + web.py + video.py + document.py)
+   ├─ Social/Article Adapters: X/Twitter (incl. Draft.js Articles), GitHub, Zhihu, Juejin, arXiv, WeChat, Reddit, HN, CSDN, Xiaohongshu
+   ├─ Video Platforms: YouTube / Bilibili / Douyin (cookie-less H5) / TikTok / Kuaishou (proxy split + subtitles + faster-whisper ASR + keyframes)
+   └─ Web & Documents: trafilatura / readability / Scrapling / curl_cffi / r.jina.ai / MarkItDown / Docling / OCR
+   │
+   ▼
+[2] Parallel Synthesis, Media & Adaptive VLM (pipeline.py + media_assets.py + llm_analyzer.py)
+   ├─ Parallel Pre-Work: depth-1 citation expansion + local/AnySearch enrichment + fast_mode pre-analysis
+   ├─ Assets & Batched VLM: SSRF-checked downloads to assets/ (0644/dedup/orphan cleanup) -> contrast/keyword rank ≤6 figures -> VLM/OCR
+   └─ Adaptive Compilation: auto / deep / fast model routing (OpenAI Responses / DeepSeek / SenseNova), 60s breakers + tagged claims
+   │
+   ▼
+[3] Dual-File Obsidian Storage, FTS5 Index & Cloud Sync (note_generator.py + notes_rag/ + cloud_sync/)
+   ├─ <notes_root>/<Category>/<Topic>/<Topic>.md   <- Distilled note (Mermaid diagrams, VLM tables, [[wikilinks]])
+   ├─ <notes_root>/<Category>/<Topic>/source.md     <- Full illustrated original archive (excluded from RAG & discovery)
+   ├─ <notes_root>/<Category>/<Topic>/assets/img_*  <- Localized images & video keyframes (relative Markdown paths)
+   ├─ <notes_root>/../.kmm_fts.sqlite3              <- External SQLite WAL + CJK 2-gram FTS5 (outside cloud-synced folder)
+   └─ rclone Cloud Sync (12+ drivers, concurrent transfers) + optional Hindsight / gbrain 3-tier recall
+   │
+   ▼
+[4] Interfaces: 14 MCP Tools (src/mcp_server.py + scripts/kmm_mcp_proxy.py) · Bearer HTTP (src/http_service.py) · Unified CLI (scripts/kmm_cli.py)
 ```
 
 ---
 
 ## Modules
 
-| Module | Directory | Description |
-|--------|-----------|-------------|
-| **Knowledge Collector** | `src/knowledge_collector/` | 9 sub-modules covering web/video/articles/documents/analysis/note generation/refinement/knowledge management |
-| **Notes RAG** | `src/notes_rag/` | Semantic search, vector retrieval, 3-tier context recall |
-| **Cloud Sync** | `src/cloud_sync/` | rclone unified driver, 12+ cloud storage bidirectional sync |
-| **Document Collection** | `src/knowledge_collector/document.py` | Public document conversion with MarkItDown plus KMM wrappers |
-| **Knowledge Augmentation** | `src/knowledge_augmentation/` | Local-first + AnySearch web fallback |
-| **Pipeline Docs** | `docs/collection-pipeline.md` | **40+ tools** with detailed descriptions and pipeline diagrams |
-| **Tool Versions** | `docs/tool-versions.md` | Verified toolchain version table |
-| **Quick Start** | `docs/quick-start.md` | Installation and first collection |
+| Module | Path | Description |
+|--------|------|-------------|
+| **Knowledge Collector** | `src/knowledge_collector/` | `pipeline.py`, `media_assets.py`, `llm_analyzer.py`, `note_generator.py`, `citation_expander.py`, `knowledge_enricher.py`, `taxonomy.py`, `web.py`, `video.py`, `document.py`, `scene_detector.py`, and `channels/` |
+| **Notes RAG & FTS5** | `src/notes_rag/` | External WAL + CJK 2-gram FTS5 index (`index.py`), 3-tier recall, `source.md` exclusion |
+| **MCP & HTTP Service** | `src/mcp_server.py` / `src/http_service.py` / `scripts/kmm_mcp_proxy.py` | 14 MCP tools (incl. `kmm_read_note`), fail-closed Bearer auth & zero-dep stdio proxy |
+| **Cloud Sync** | `src/cloud_sync/` | Unified `rclone` driver (12+ cloud providers, concurrent sync & remote readback `verify_remote_file`) |
+| **Knowledge Augmentation** | `src/knowledge_augmentation/` | Local-first search + AnySearch vertical search & web extraction fallback |
+| **Unified CLI & Ops** | `src/kmm_cli.py` / `scripts/` | Consolidated 10-subcommand `kmm_cli.py`, `knowledge_discovery.py`, `book_to_skill.py`, `nightly_maintenance.py` |
+| **Documentation** | `docs/` | [API Reference](docs/api-reference.md), [Collection Pipeline](docs/collection-pipeline.md), [Cloud Sync](docs/cloud-sync.md), [Quick Start](docs/quick-start.md), [Tool Versions](docs/tool-versions.md) |
 
 ---
 
@@ -128,7 +138,7 @@ Supports **YouTube** (`youtu.be`, `/shorts`), **Bilibili** (`b23.tv`), **Douyin*
 | **Magic-PDF** | ⭐⭐⭐⭐ | PDF → Markdown conversion |
 | **MinerU** | ⭐⭐⭐⭐ | Document content intelligent extraction |
 | **PaddleOCR** | ⭐⭐⭐⭐ | Baidu open-source high-accuracy OCR (70k⭐) |
-| **book_cache_manager** | ⭐⭐⭐⭐ | 710+ book index + on-demand cache + auto-refinement |
+| **book_cache_manager** | ⭐⭐⭐⭐ | On-demand book cache, keyword index & auto-refinement |
 
 ### 📝 Article & Social Channels (10 adapters)
 
@@ -175,6 +185,36 @@ The installer automatically:
 
 ## Usage
 
+### End-to-End Dual-File Ingestion (`ingest_link` + `read_note`)
+
+```text
+<notes_root>/../.kmm_fts.sqlite3                 # External SQLite WAL + CJK 2-gram FTS5 (outside cloud sync)
+<notes_root>/<Category>/<Topic>/
+├── <Topic>.md                                   # Distilled study note (summary, Mermaid, VLM tables, wikilinks)
+├── source.md                                    # Full illustrated original archive (excluded from RAG/discovery)
+├── <Topic>.knowledge.json                       # Structured claims, keywords & citations
+└── assets/
+    ├── img_01.jpg ...                           # Localized article images / video keyframes (0644 perms)
+```
+
+```python
+from knowledge_collector import ingest_link, read_note
+
+# 1) Collect Web / X Long Article / WeChat / Zhihu / GitHub / Video end-to-end
+res = ingest_link(
+    "https://example.com/article",
+    model_profile="auto",          # auto / deep / fast
+    deep_note=True,
+    save_source_archive=True,
+    sync_remote="onedrive:Obsidian/Study Notes",
+)
+print(res["category"], res["note_path"], res["timings"])
+
+# 2) Read back locally and verify cloud upload
+verified = read_note(res["note_path"], verify_remote=True)
+print(verified["exists"], verified["remote_verification"]["verified"])
+```
+
 ### Document Analysis
 
 ```bash
@@ -182,24 +222,20 @@ The installer automatically:
 python3 -m knowledge_collector.document report.pdf
 python3 -m knowledge_collector.document --batch ./docs/ --progress
 
-# SenseNova PDF — if the host provides the dispatcher scripts
-python3 sensenova_dispatcher.py pdf report.pdf
-
-# SenseNova PPT — full slide extraction
-python3 sensenova_dispatcher.py ppt presentation.pptx
-
-# SenseNova Word — body + tables + formatting
-python3 sensenova_dispatcher.py word document.docx
+# SenseNova PDF / PPT / Word dispatch
+python3 scripts/sensenova_dispatcher.py pdf report.pdf
+python3 scripts/sensenova_dispatcher.py ppt presentation.pptx
+python3 scripts/sensenova_dispatcher.py word document.docx
 ```
 
 ### Book Auto-Refinement
 
 ```bash
 # Full pipeline (recommended)
-python3 book_to_skill.py all book.pdf --name machine-learning
+python3 scripts/book_to_skill.py all book.pdf --name machine-learning
 
 # Auto-triggered via cache manager
-python3 book_cache_manager.py cache book.pdf
+python3 scripts/book_cache_manager.py cache book.pdf
 # → automatically triggers refinement pipeline
 ```
 
@@ -220,10 +256,10 @@ gbrain search "knowledge graph" --limit 5
 
 ### Knowledge Discovery (automated)
 
-Runs automatically every Sunday. Manual trigger:
+Runs automatically via `scripts/nightly_maintenance.py`. Manual trigger:
 
 ```bash
-python3 knowledge_discovery.py
+python3 scripts/knowledge_discovery.py
 ```
 
 ### HTTP + MCP Shared Service (v0.5.2)
@@ -239,6 +275,11 @@ python3 src/http_service.py
 KMM_SERVICE_URL=http://127.0.0.1:18860 KMM_SERVICE_TOKEN_FILE=/path/to/bearer.key \
   python3 scripts/kmm_mcp_proxy.py
 ```
+
+**14 Exposed MCP Tools (`src/mcp_server.py`):**
+- Ingestion & readback: `kmm_ingest_link`, `kmm_read_note`, `kmm_collect_web`, `kmm_collect_video`, `kmm_collect_article`, `kmm_collect_document`
+- Search & synthesis: `kmm_search`, `kmm_expand_citations`, `kmm_analyze`
+- Notes, taxonomy & cloud sync: `kmm_create_note`, `kmm_list_categories`, `kmm_list_drives`, `kmm_sync_notes`, `kmm_health`
 
 ### Environment Variables Reference
 
@@ -306,7 +347,8 @@ User search → search_notes("BYD 2026Q1 earnings")
 
 | Function | Description |
 |----------|-------------|
-| `ingest_link(url_or_path, ...)` | End-to-end ingestion, citation expansion, enrichment, taxonomy classification, and optional cloud sync |
+| `ingest_link(url_or_path, ...)` | End-to-end ingestion, citation expansion, enrichment, batched VLM, dual-file archive & optional sync |
+| `read_note(note_path, *, category, topic, ...)` | Strict `KMM_NOTES_DIR` readback with optional remote check (`kmm_read_note`) |
 | `collect_web(url)` | Collect web content → knowledge base |
 | `collect_video(url)` | Collect video content (OCR+ASR) |
 | `collect_article(source, keyword)` | Collect article content |
