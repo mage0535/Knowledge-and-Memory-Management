@@ -197,7 +197,7 @@ def rewrite_markdown_image_urls(markdown: str, downloaded: list[dict[str, Any]])
     return rewritten, unreferenced
 
 
-def _encode_jpeg_b64(local_path: str, max_side: int = 1280) -> str | None:
+def _encode_jpeg_b64(local_path: str, max_side: int = 1024) -> str | None:
     try:
         from PIL import Image
 
@@ -240,10 +240,10 @@ def _resolve_vision_targets() -> list[dict[str, str]]:
 
 
 def _parse_vlm_response(target: dict[str, str], resp: Any) -> dict[str, Any]:
-    from .llm_analyzer import _extract_json_object, _extract_sse_responses_text
+    from .llm_analyzer import _decode_response_text, _extract_json_object, _extract_sse_responses_text
 
     ctype = (getattr(resp, "headers", None) or {}).get("Content-Type", "").lower()
-    raw_text = getattr(resp, "text", "") or ""
+    raw_text = _decode_response_text(resp)
     if "text/event-stream" in ctype or raw_text.lstrip().startswith(("event:", "data:")):
         text = _extract_sse_responses_text(raw_text)
     else:
@@ -262,7 +262,7 @@ def analyze_diagrams_vlm(
     *,
     title: str = "",
     max_diagrams: int = 5,
-    timeout: float = 55.0,
+    timeout: float = 65.0,
 ) -> list[dict[str, Any]]:
     """Annotate high-information figures using a single batched VLM call, falling back to RapidOCR."""
     selected = _select_vlm_candidates(downloaded, max(0, min(int(max_diagrams), 6)))

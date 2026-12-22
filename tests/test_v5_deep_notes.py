@@ -503,3 +503,33 @@ def test_pipeline_v5_dual_file_assets_no_self_link_and_dry_run_clean(monkeypatch
     props = TOOLS["kmm_ingest_link"]["inputSchema"]["properties"]
     for key in ("download_images", "vlm_diagrams", "deep_note", "save_source_archive", "model_profile", "model"):
         assert key in props
+
+
+def test_sse_utf8_decoding_without_charset_header():
+    import requests
+    from knowledge_collector import llm_analyzer as llm_mod
+    from knowledge_collector import media_assets as ma_mod
+
+    def _make_iso_sse_response(raw_sse: str) -> requests.Response:
+        resp = requests.Response()
+        resp.status_code = 200
+        resp.headers["Content-Type"] = "text/event-stream"  # No charset -> requests sets ISO-8859-1!
+        resp.encoding = "ISO-8859-1"
+        resp._content = raw_sse.encode("utf-8")
+        return resp
+
+    cn_md = "## 📖 概览与核心结论\n【原文依据】ESP32-S3 与 RK3576 硬件选型对比"
+    llm_sse = f'data: {{"type":"response.output_text.done","text":{json.dumps(cn_md, ensure_ascii=False)}}}\n\ndata: [DONE]\n'
+    llm_resp = _make_iso_sse_response(llm_sse)
+    decoded = llm_mod._decode_response_text(llm_resp)
+    extracted = llm_mod._extract_sse_text(decoded)
+    assert "概览与核心结论" in extracted
+    assert "ESP32-S3 与 RK3576" in extracted
+    assert "ðŸ" not in extracted and "æ¦" not in extracted
+
+    vlm_payload = json.dumps({"figures": [{"index": 1, "caption": "整体方案架构图：云端大脑直连网关", "kind": "diagram", "extracted_markdown": ""}]}, ensure_ascii=False)
+    vlm_sse = f'data: {{"type":"response.output_text.done","text":{json.dumps(vlm_payload, ensure_ascii=False)}}}\n\ndata: [DONE]\n'
+    vlm_resp = _make_iso_sse_response(vlm_sse)
+    parsed = ma_mod._parse_vlm_response({"mode": "responses"}, vlm_resp)
+    assert parsed["figures"][0]["caption"] == "整体方案架构图：云端大脑直连网关"
+    assert "æ•" not in parsed["figures"][0]["caption"]

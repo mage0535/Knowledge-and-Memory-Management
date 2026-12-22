@@ -135,6 +135,13 @@ def _read_active_model_selection() -> tuple[str, str] | None:
     return resolved
 
 
+def _decode_response_text(resp: Any) -> str:
+    raw = getattr(resp, "content", None)
+    if isinstance(raw, (bytes, bytearray)) and raw:
+        return bytes(raw).decode("utf-8", errors="replace")
+    return str(getattr(resp, "text", "") or "")
+
+
 def _extract_sse_text(raw_text: str) -> str:
     deltas, final_texts, completed_texts, chat_deltas = [], [], [], []
     for line in (raw_text or "").splitlines():
@@ -227,10 +234,10 @@ class LlmKnowledgeAnalyzer:
         prov = provider_alias.strip().lower()
         tier = _infer_model_tier(model_id)
         if prov in {"openai-codex", "openai-responses", "codex-responses", "codex", "openai"}:
-            return LlmTarget(provider="openai-responses", base_url=f"{broker}/v1/responses", model=model_id.strip(), api_key=key, timeout=90.0 if tier == "deep" else 60.0, tier=tier)
+            return LlmTarget(provider="openai-responses", base_url=f"{broker}/v1/responses", model=model_id.strip(), api_key=key, timeout=140.0 if tier == "deep" else 60.0, tier=tier)
         if prov in {"deepseek", "sensenova", "media-vision-fallback"}:
             dt = "sensenova" in prov or "sensenova" in model_id.lower()
-            return LlmTarget(provider="openai-compatible", base_url=f"{broker}/{prov}/v1/chat/completions", model=model_id.strip(), api_key=key, disable_thinking=dt, timeout=80.0 if tier == "deep" else 45.0, tier=tier)
+            return LlmTarget(provider="openai-compatible", base_url=f"{broker}/{prov}/v1/chat/completions", model=model_id.strip(), api_key=key, disable_thinking=dt, timeout=140.0 if tier == "deep" else 60.0, tier=tier)
         return None
 
     def _load_targets(self) -> list[LlmTarget]:
@@ -395,7 +402,7 @@ class LlmKnowledgeAnalyzer:
         resp = _get_llm_session().post(endpoint, json=body, headers=self._headers(), timeout=eff_timeout, **kw)
         resp.raise_for_status()
         ctype = (getattr(resp, "headers", None) or {}).get("Content-Type", "").lower()
-        body_text = getattr(resp, "text", "") or ""
+        body_text = _decode_response_text(resp)
         if "text/event-stream" in ctype or body_text.lstrip().startswith(("event:", "data:")):
             return _extract_sse_text(body_text)
         return self._extract_content(resp.json())
@@ -462,7 +469,7 @@ class LlmKnowledgeAnalyzer:
         system_msg = (
             "你是一位精通个人知识管理（Obsidian / Karpathy LLM Wiki / 费曼拆解法）的研究分析师。"
             "请把给定资料编译为一篇结构严谨、图文并茂、有实质扩展深度的**简体中文** Obsidian 学习笔记。"
-            "必须严格区分事实边界：【原文依据】与【延伸扩展】绝不混淆；保留原文关键型号、参数、实测数字、步骤与避坑细节，绝不把长文压成空泛几句话，也不要输出整段原文拷贝或 YAML frontmatter 或顶级 `# 标题`。"
+            "必须严格区分事实边界：【原文依据】与【延伸扩展】绝不混淆；保留原文关键型号、参数、实测数字、步骤与避坑细节，总篇幅控制在约 3000–6000 字高密度精华，用清晰对比表与简洁要点表达，绝不把长文压成空泛几句话，也不要输出整段原文拷贝、多余套话、YAML frontmatter 或顶级 `# 标题`。"
         )
         prompt = (
             f"请根据以下输入，直接以 `## 📖 概览与核心结论` 开头输出 Markdown 正文：\n\n"
@@ -485,7 +492,7 @@ class LlmKnowledgeAnalyzer:
         for target in targets:
             self._active_target = target
             try:
-                eff_to = max(75.0, float(target.timeout or self.request_timeout))
+                eff_to = max(120.0, float(target.timeout or self.request_timeout))
                 raw_out = self._call_llm_text(prompt, system=system_msg, max_tokens=max_toks, timeout=eff_to, stream=True)
                 cleaned = _clean_compiled_markdown(raw_out, title=title)
                 if len(cleaned) >= 350 and "## " in cleaned:
