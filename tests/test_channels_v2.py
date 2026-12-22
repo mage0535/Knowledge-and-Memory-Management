@@ -452,6 +452,7 @@ def test_new_channel_and_video_fallbacks(monkeypatch):
     assert zh_q.metadata["via"] == "zhihu-question-api"
 
     # 2. Reddit Arctic Shift fallback (post & subreddit) + proxy="" override
+    monkeypatch.delenv("ANYSEARCH_API_KEY", raising=False)
     rd = reddit_mod.RedditAdapter()
     arctic_proxies = []
 
@@ -663,6 +664,7 @@ def test_reddit_plan_a_extensions(monkeypatch, tmp_path):
 
     # 3. Arctic Shift /api/comments/tree + PullPush secondary fallback
     monkeypatch.delenv("KMM_REDDIT_COOKIE_FILE", raising=False)
+    monkeypatch.delenv("ANYSEARCH_API_KEY", raising=False)
 
     def fake_tree_and_pullpush(url, **kw):
         if "arctic-shift.photon-reddit.com/api/posts/ids" in url:
@@ -712,3 +714,83 @@ def test_reddit_plan_a_extensions(monkeypatch, tmp_path):
     assert res_oauth.metadata["via"] == "oauth-subreddit"
     assert seen_oauth == [("https://oauth.reddit.com/r/Python/top.json?limit=30", "Bearer tok_abc")]
     reddit_mod._OAUTH_CACHE.clear()
+
+
+def test_reddit_anysearch_cookieless_and_removed_fallthrough(monkeypatch):
+    from knowledge_augmentation.anysearch_client import AnySearchClient
+    from knowledge_collector.channels import reddit as reddit_mod
+
+    # 1. Verify AnySearchClient.extract_detail & extract normalize dict responses cleanly
+    client = AnySearchClient(api_key="test-cred")
+    monkeypatch.setattr(
+        client,
+        "_call_tool",
+        lambda tool, args: {"url": args["url"], "title": "Python", "content": "Real subreddit body content"},
+    )
+    assert client.extract("https://www.reddit.com/r/Python/top/") == "Real subreddit body content"
+    assert client.extract_detail("https://www.reddit.com/r/Python/top/")["title"] == "Python"
+
+    # 2. Verify RedditAdapter uses AnySearch extract cleanly (strips chrome/ads, filters media links)
+    rd = reddit_mod.RedditAdapter()
+    monkeypatch.delenv("KMM_REDDIT_COOKIE_FILE", raising=False)
+    monkeypatch.delenv("REDDIT_CLIENT_ID", raising=False)
+    monkeypatch.delenv("REDDIT_CLIENT_SECRET", raising=False)
+    monkeypatch.setenv("ANYSEARCH_API_KEY", "test-cred")
+
+    sub_extract_md = (
+        "[Skip to main content](https://www.reddit.com/r/Python/top/#main-content) Python\n"
+        "![](https://styles.redditmedia.com/t5_2qh0y/icon.png)\n"
+        "# r/Python News\n\n"
+        "Top\n\nOpen sort options\n\nThis Week\n\n"
+        "[**PEP 750 Release Discussion**](https://www.reddit.com/r/Python/comments/pep750/pep/)\n"
+        "Check full spec at [Python PEPs](https://peps.python.org/pep-0750/) for details on template strings.\n"
+    )
+    thread_extract_md = (
+        "[Skip to main content](https://www.reddit.com/r/Python/comments/1yctf4f/#main-content) Showcase Thread : r/Python\n"
+        "# Showcase Thread\n\n"
+        "Built an open-source tool: [MyTool](https://github.com/example/mytool).\n\n"
+        "u/adbrand • [Ad](https://www.reddit.com/user/adbrand/)\n\nPromoted ad body copy\n\nLearn More\n\n"
+        "# Comments Section\n\n"
+        "**Total-Reasonable**: Four production tools I built in Python this month using async pipelines.\n"
+    )
+
+    monkeypatch.setattr(reddit_mod, "http_get", lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("403 Blocked")))
+    monkeypatch.setattr(
+        AnySearchClient,
+        "extract_detail",
+        lambda self, u: (
+            {"url": u, "title": "Python", "content": sub_extract_md}
+            if "/r/Python/top" in u
+            else (
+                {"url": u, "title": "[ Removed by moderator ] : r/LocalLLaMA", "content": "[ Removed by moderator ] Go to LocalLLaMA"}
+                if "1yn9an0" in u
+                else {"url": u, "title": "Showcase Thread : r/Python", "content": thread_extract_md}
+            )
+        ),
+    )
+
+    res_sub = rd.fetch("https://www.reddit.com/r/Python/top/")
+    assert res_sub.extraction_quality == "medium"
+    assert res_sub.metadata["via"] == "anysearch-extract"
+    assert "PEP 750 Release Discussion" in res_sub.content_blocks[0]["text"]
+    assert "Open sort options" not in res_sub.content_blocks[0]["text"]
+    assert [l["url"] for l in res_sub.metadata["outbound_links"]] == ["https://peps.python.org/pep-0750/"]
+
+    res_thread = rd.fetch("https://www.reddit.com/r/Python/comments/1yctf4f/showcase_thread/")
+    assert res_thread.extraction_quality == "high"
+    assert res_thread.metadata["via"] == "anysearch-extract"
+    assert "Comments Section" in res_thread.content_blocks[0]["text"]
+    assert "Promoted ad body copy" not in res_thread.content_blocks[0]["text"]
+    assert res_thread.metadata["outbound_links"][0]["url"] == "https://github.com/example/mytool"
+
+    # 3. Removed live page must fall through AnySearch to Arctic Shift recovery
+    def fake_arctic_recovery(url, **kw):
+        if "arctic-shift.photon-reddit.com/api/posts/ids" in url:
+            return 200, url, json.dumps({"data": [{"title": "Recovered Archived Post", "author": "op", "subreddit": "LocalLLaMA", "selftext": "Archived details", "score": 10, "num_comments": 1}]})
+        raise RuntimeError("403 Blocked")
+
+    monkeypatch.setattr(reddit_mod, "http_get", fake_arctic_recovery)
+    res_removed = rd.fetch("https://www.reddit.com/r/LocalLLaMA/comments/1yn9an0/")
+    assert res_removed.extraction_quality == "high"
+    assert res_removed.metadata["via"] == "arctic-shift"
+    assert res_removed.title == "Recovered Archived Post"

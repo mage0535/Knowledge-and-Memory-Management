@@ -74,13 +74,23 @@ class AnySearchClient:
         """查询全部垂直领域"""
         return self._call_tool("list_domains", {})
 
+    def extract_detail(self, url: str) -> dict[str, str]:
+        """提取 URL 结构化内容（返回 url/title/content）"""
+        result = self._call_tool("extract", {"url": url})
+        if isinstance(result, dict):
+            return {
+                "url": str(result.get("url") or url),
+                "title": str(result.get("title") or ""),
+                "content": str(result.get("content") or ""),
+            }
+        if isinstance(result, list):
+            texts = [str(r.get("text") or "") for r in result if isinstance(r, dict)]
+            return {"url": url, "title": "", "content": "\n".join(t for t in texts if t)}
+        return {"url": url, "title": "", "content": str(result or "")}
+
     def extract(self, url: str) -> str:
         """提取 URL 内容（HTML → Markdown）"""
-        result = self._call_tool("extract", {"url": url})
-        if isinstance(result, list):
-            texts = [r.get("text", "") for r in result if isinstance(r, dict)]
-            return "\n".join(texts)
-        return str(result)
+        return self.extract_detail(url)["content"]
 
     # ── 内部 ────────────────────────────────────────────────
 

@@ -224,7 +224,15 @@ class RedditAdapter(ChannelAdapter):
             except Exception as exc:
                 errors.append(f"rss({rss_url}): {exc}")
 
-        # 5. Primary archive fallback: Arctic Shift (direct proxy="" first, comments/tree -> search)
+        # 5. Cookie-less live web extraction via AnySearch extract (automatically bypassed if post is removed/empty)
+        try:
+            parsed_anysearch = self._fetch_anysearch_extract(post_url)
+            if parsed_anysearch is not None:
+                return parsed_anysearch
+        except Exception as exc:
+            errors.append(f"anysearch-extract: {exc}")
+
+        # 6. Primary archive fallback: Arctic Shift (direct proxy="" first, comments/tree -> search)
         try:
             parsed_arctic = self._fetch_arctic_shift(clean_base, post_url, max_comments)
             if parsed_arctic is not None:
@@ -232,7 +240,7 @@ class RedditAdapter(ChannelAdapter):
         except Exception as exc:
             errors.append(f"arctic-shift: {exc}")
 
-        # 6. Secondary archive fallback: PullPush (strict 8s timeout)
+        # 7. Secondary archive fallback: PullPush (strict 8s timeout)
         try:
             parsed_pullpush = self._fetch_pullpush(clean_base, post_url, max_comments)
             if parsed_pullpush is not None:
@@ -246,6 +254,83 @@ class RedditAdapter(ChannelAdapter):
             title="Reddit Thread",
             extraction_quality="failed",
             metadata={"error": "; ".join(errors) or "reddit fetch failed", "blocked": True},
+        )
+
+    def _fetch_anysearch_extract(self, post_url: str) -> ChannelContent | None:
+        anysearch_cred = (os.environ.get("ANYSEARCH_API_KEY") or "").strip()
+        if not anysearch_cred:
+            return None
+        try:
+            from knowledge_augmentation import AnySearchClient
+        except ImportError:
+            from ...knowledge_augmentation import AnySearchClient  # type: ignore[no-redef]
+
+        endpoint = (os.environ.get("ANYSEARCH_ENDPOINT") or "").strip()
+        client = AnySearchClient(api_key=anysearch_cred, endpoint=endpoint) if endpoint else AnySearchClient(api_key=anysearch_cred)
+        detail = client.extract_detail(post_url)
+        raw_title = str(detail.get("title") or "").strip()
+        raw_content = str(detail.get("content") or "").strip()
+        if not raw_content:
+            return None
+
+        combined_head = f"{raw_title}\n{raw_content[:600]}".lower()
+        if (
+            "removed by moderator" in combined_head
+            or "welcome to reddit" in raw_title.lower()
+            or raw_title.strip().lower() == "[deleted]"
+            or any(m in combined_head for m in _HTML_BLOCK_MARKERS)
+        ):
+            return None
+
+        cleaned = _clean_anysearch_reddit_markdown(raw_content)
+        if len(cleaned) < 120:
+            return None
+
+        sub_m = re.search(r"/r/([A-Za-z0-9_]+)", post_url, re.IGNORECASE)
+        subreddit = sub_m.group(1) if sub_m else ""
+        is_thread = "/comments/" in post_url
+        title = raw_title
+        if not is_thread and subreddit and (not title or title.lower() in (subreddit.lower(), "reddit")):
+            suffix = post_url.rstrip("/").rsplit("/", 1)[-1] or "feed"
+            title = f"r/{subreddit}" if suffix.lower() == subreddit.lower() else f"r/{subreddit} ({suffix})"
+        elif not title or title.lower() == subreddit.lower():
+            h_match = re.search(r"^#\s+(.+)$", cleaned, re.MULTILINE)
+            title = h_match.group(1).strip() if h_match else (f"r/{subreddit}" if subreddit else "Reddit")
+        title = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", title)
+        title = re.sub(r"\s+", " ", title).strip()
+
+        excluded_hosts = ("reddit.com", "redditmedia.com", "redditstatic.com", "redd.it")
+        outbound = [
+            link
+            for link in extract_markdown_links(cleaned)
+            if not any(
+                (urlparse(link["url"]).hostname or "").lower() == h
+                or (urlparse(link["url"]).hostname or "").lower().endswith(f".{h}")
+                for h in excluded_hosts
+            )
+        ]
+
+        return ChannelContent(
+            source_platform="reddit",
+            source_url=post_url,
+            title=title[:180],
+            author="",
+            published_at="",
+            language="en",
+            content_blocks=[
+                {
+                    "type": "text",
+                    "text": f"# {title}\nSource: {post_url}\n\n{cleaned}".strip(),
+                    "order": 0,
+                    "source_ref": post_url,
+                }
+            ],
+            extraction_quality="high" if is_thread else "medium",
+            metadata={
+                "subreddit": subreddit,
+                "via": "anysearch-extract",
+                "outbound_links": outbound[:25],
+            },
         )
 
     def _fetch_oauth(
@@ -668,6 +753,67 @@ class RedditAdapter(ChannelAdapter):
             extraction_quality="medium",
             metadata={"via": "rss", "outbound_links": outbound_links[:25]},
         )
+
+
+_REDDIT_UI_CHROME_LINES = {
+    "open sort options",
+    "best",
+    "hot",
+    "new",
+    "top",
+    "rising",
+    "today",
+    "now",
+    "this week",
+    "this month",
+    "this year",
+    "all time",
+    "change post view",
+    "card",
+    "compact",
+    "open comment sort options",
+    "controversial",
+    "old",
+    "q&a",
+    "sort by:",
+    "learn more",
+}
+_REDDIT_CHROME_LINK_RE = re.compile(r"^\[(?:Feed|About|Best|Hot|New|Top|Rising|Now|Today|This Week|This Month|This Year|All Time|Card|Compact|Controversial|Old|Q&A)\]\(https://www\.reddit\.com/r/[^)]+\)$")
+
+
+def _clean_anysearch_reddit_markdown(raw_md: str) -> str:
+    text = re.sub(r"\[Skip to main content\]\([^)]+\)\s*[^\n]*", "", raw_md or "")
+    text = re.sub(r"\[!\[[^\]]*\]\(https://styles\.redditmedia\.com/[^)]+\)\]\([^)]+\)", "", text)
+    text = re.sub(r"!\[[^\]]*\]\(https://(?:styles|emoji)\.redditmedia\.com/[^)]+\)", "", text)
+    text = re.sub(r"\[!\[[^\]]*avatar[^\]]*\]\([^)]+\)[^\]]*\]\([^)]+\)", "", text, flags=re.IGNORECASE)
+
+    out_lines: list[str] = []
+    in_ad = False
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not stripped:
+            out_lines.append("")
+            continue
+        if "• [Ad](" in stripped:
+            in_ad = True
+            continue
+        if in_ad:
+            if stripped.startswith(("# ", "## ", "### ", "Sort by:", "[![")) or stripped == "# Comments Section":
+                in_ad = False
+            else:
+                continue
+        if stripped.lower() in _REDDIT_UI_CHROME_LINES:
+            continue
+        if _REDDIT_CHROME_LINK_RE.match(stripped):
+            continue
+        if re.match(r"^\[?\s*\\?\s*Go to [^\]]+\]\(https://www\.reddit\.com/r/[^)]+\)$", stripped):
+            continue
+        if stripped.startswith("![Thumbnail image:") and "reddit.com" in raw_md[:200] and len(out_lines) > 0 and out_lines[-1] == "":
+            continue
+        out_lines.append(line)
+
+    cleaned = "\n".join(out_lines)
+    return re.sub(r"\n{3,}", "\n\n", cleaned).strip()
 
 
 def _flatten_arctic_tree(nodes: Any, max_count: int, depth: int = 0) -> list[dict[str, Any]]:
