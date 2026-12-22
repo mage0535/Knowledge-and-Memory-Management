@@ -210,28 +210,22 @@ def test_zhihu_juejin_arxiv_reddit_wechat_adapters(monkeypatch):
     assert ax_ok.title == "Retrieval Augmented Generation Survey"
     assert "RAG improves factuality" in ax_ok.content_blocks[0]["text"]
 
-    # 4. Reddit: RSS fallback when .json fails
+    # 4. Reddit: normalized r/ slug & JSON outbound link extraction
     rd = reddit_mod.RedditAdapter()
-    rss_xml = """<?xml version="1.0" encoding="UTF-8"?>
-    <feed xmlns="http://www.w3.org/2005/Atom">
-      <title>LocalLLaMA Discussion</title>
-      <entry>
-        <title>Best quantization settings</title>
-        <author><name>/u/alice</name></author>
-        <updated>2026-01-01T00:00:00Z</updated>
-        <content type="html">&lt;p&gt;Check &lt;a href="https://github.com/ggerganov/llama.cpp"&gt;llama.cpp&lt;/a&gt; benchmarks.&lt;/p&gt;</content>
-      </entry>
-    </feed>"""
+    json_thread = [
+        {"kind": "Listing", "data": {"children": [{"kind": "t3", "data": {"title": "Best quantization settings", "author": "alice", "subreddit": "LocalLLaMA", "selftext": "Check [llama.cpp](https://github.com/ggerganov/llama.cpp) benchmarks.", "url": "", "score": 42, "num_comments": 1}}]}},
+        {"kind": "Listing", "data": {"children": []}},
+    ]
+    seen_rd_urls = []
 
     def fake_rd_get(url, timeout=18, **kw):
-        if url.endswith(".json"):
-            raise RuntimeError("403 Blocked")
-        return 200, url, rss_xml
+        seen_rd_urls.append(url)
+        return 200, url, json.dumps(json_thread)
 
     monkeypatch.setattr(reddit_mod, "http_get", fake_rd_get)
-    rd_ok = rd.fetch("https://www.reddit.com/r/LocalLLaMA/comments/abc123/test/")
-    assert rd_ok.extraction_quality == "medium"
-    assert rd_ok.metadata["via"] == "rss"
+    rd_ok = rd.fetch("r/LocalLLaMA/comments/abc123/test/")
+    assert seen_rd_urls and "/r/r/" not in seen_rd_urls[0]
+    assert rd_ok.extraction_quality == "high"
     assert rd_ok.metadata["outbound_links"][0]["url"] == "https://github.com/ggerganov/llama.cpp"
 
     # 5. WeChat: block detection

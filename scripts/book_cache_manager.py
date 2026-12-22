@@ -6,11 +6,9 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
-import shutil
 import subprocess
 import sys
 import time
-
 
 CACHE_ROOT = Path(os.environ.get("KMM_BOOK_CACHE_DIR", Path.home() / "knowledge" / "book_cache"))
 INDEX_FILE = Path(os.environ.get("KMM_BOOK_INDEX_FILE", CACHE_ROOT / "book_index.json"))
@@ -23,9 +21,7 @@ def ensure_dirs() -> None:
 
 
 def load_index() -> dict:
-    if not INDEX_FILE.exists():
-        return {"books": []}
-    return json.loads(INDEX_FILE.read_text(encoding="utf-8"))
+    return json.loads(INDEX_FILE.read_text(encoding="utf-8")) if INDEX_FILE.exists() else {"books": []}
 
 
 def save_index(payload: dict) -> None:
@@ -35,61 +31,40 @@ def save_index(payload: dict) -> None:
 
 def rebuild_index_from_listing(listing_file: str) -> dict:
     books = []
-    for line in Path(listing_file).read_text(encoding="utf-8", errors="replace").splitlines():
-        line = line.strip()
-        if not line:
+    for raw in Path(listing_file).read_text(encoding="utf-8", errors="replace").splitlines():
+        if len(parts := raw.strip().split(maxsplit=1)) != 2:
             continue
-        parts = line.split(maxsplit=1)
-        if len(parts) != 2:
-            continue
-        size_text, path_text = parts
         try:
-            size_bytes = int(size_text)
+            size_bytes = int(parts[0])
         except ValueError:
             continue
-        filename = Path(path_text).name
-        books.append(
-            {
-                "filename": filename,
-                "remote_path": path_text,
-                "size_bytes": size_bytes,
-                "size_mb": round(size_bytes / 1048576, 2),
-                "format": Path(filename).suffix.lstrip(".").lower(),
-                "category": Path(path_text).parent.name,
-            }
-        )
+        fn = Path(parts[1]).name
+        books.append({"filename": fn, "remote_path": parts[1], "size_bytes": size_bytes, "size_mb": round(size_bytes / 1048576, 2), "format": Path(fn).suffix.lstrip(".").lower(), "category": Path(parts[1]).parent.name})
     payload = {"books": books, "generated_at": time.time()}
     save_index(payload)
     return payload
 
 
 def search_books(keyword: str) -> list[dict]:
-    keyword_lower = keyword.lower()
-    return [
-        book
-        for book in load_index().get("books", [])
-        if keyword_lower in book["filename"].lower() or keyword_lower in book["category"].lower()
-    ]
+    kw = keyword.lower()
+    return [b for b in load_index().get("books", []) if kw in b["filename"].lower() or kw in b["category"].lower()]
 
 
 def cache_book(filename: str) -> int:
     if not REMOTE_ROOT:
         print("KMM_BOOK_REMOTE not configured", file=sys.stderr)
         return 1
-    matches = search_books(filename)
-    if not matches:
+    if not (matches := search_books(filename)):
         print(f"book not found: {filename}", file=sys.stderr)
         return 1
     ensure_dirs()
-    book = matches[0]
-    remote_target = f"{REMOTE_ROOT.rstrip(':')}:{book['remote_path']}"
-    result = subprocess.run(["rclone", "copyto", remote_target, str(CACHE_FILES_DIR / book["filename"])])
-    return result.returncode
+    b = matches[0]
+    return subprocess.run(["rclone", "copyto", f"{REMOTE_ROOT.rstrip(':')}:{b['remote_path']}", str(CACHE_FILES_DIR / b["filename"])]).returncode
 
 
 def list_cached() -> list[str]:
     ensure_dirs()
-    return sorted(item.name for item in CACHE_FILES_DIR.iterdir() if item.is_file())
+    return sorted(i.name for i in CACHE_FILES_DIR.iterdir() if i.is_file())
 
 
 def main() -> int:
@@ -97,17 +72,17 @@ def main() -> int:
     if len(sys.argv) < 2:
         print("usage: book_cache_manager.py <search|rebuild-index|list-cached|cache> ...")
         return 1
-    command = sys.argv[1]
-    if command == "search" and len(sys.argv) >= 3:
+    cmd = sys.argv[1]
+    if cmd == "search" and len(sys.argv) >= 3:
         print(json.dumps(search_books(sys.argv[2]), ensure_ascii=False, indent=2))
         return 0
-    if command == "rebuild-index" and len(sys.argv) >= 3:
+    if cmd == "rebuild-index" and len(sys.argv) >= 3:
         print(json.dumps(rebuild_index_from_listing(sys.argv[2]), ensure_ascii=False, indent=2))
         return 0
-    if command == "list-cached":
+    if cmd == "list-cached":
         print(json.dumps(list_cached(), ensure_ascii=False, indent=2))
         return 0
-    if command == "cache" and len(sys.argv) >= 3:
+    if cmd == "cache" and len(sys.argv) >= 3:
         return cache_book(sys.argv[2])
     print("invalid command", file=sys.stderr)
     return 1

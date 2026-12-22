@@ -1,108 +1,70 @@
-"""
-知识精炼模块 — 知识采集管线 → 结构化输出
+"""PDF/document book-to-skill refinement bridge with HTTP local-path enforcement."""
 
-将原始采集内容（PDF/网页/视频笔记）精炼为结构化知识：
-- Hermes Skill 格式（可加载技能）
-- KMM 精炼笔记（glossary + patterns + cheatsheet）
-- 术语表 + 模式库 + 速查表
-
-依赖: book_to_skill 管线（$AGENT_HOME/scripts/book_to_skill.py）
-"""
+from __future__ import annotations
 
 import os
+from pathlib import Path
 import subprocess
 import sys
-from pathlib import Path
 
-HERMES_SKILLS = Path(os.environ.get("HERMES_SKILLS_DIR",
-    os.path.expanduser("~/.hermes/skills")))
-KMM_NOTES = Path(os.environ.get("KMM_NOTES_DIR",
-    os.path.expanduser("~/knowledge/structured")))
+from runtime_support import resolve_agent_home, resolve_notes_root, validate_local_path_for_context
+
+
+_DEFAULT_HERMES_SKILLS = os.path.expanduser("~/.hermes/skills")
+_DEFAULT_KMM_NOTES = os.path.expanduser("~/knowledge/structured")
+HERMES_SKILLS = Path(os.environ.get("HERMES_SKILLS_DIR", _DEFAULT_HERMES_SKILLS))
+KMM_NOTES = Path(os.environ.get("KMM_NOTES_DIR", _DEFAULT_KMM_NOTES))
+
+
+def _hermes_skills() -> Path:
+    if (env := os.environ.get("HERMES_SKILLS_DIR", "").strip()):
+        return Path(env).expanduser()
+    return HERMES_SKILLS if str(HERMES_SKILLS) != _DEFAULT_HERMES_SKILLS else (resolve_agent_home() / "skills")
+
+
+def _kmm_notes() -> Path:
+    if (env := os.environ.get("KMM_NOTES_DIR", "").strip()):
+        return Path(env).expanduser()
+    return KMM_NOTES if str(KMM_NOTES) != _DEFAULT_KMM_NOTES else (resolve_notes_root().parent / "structured")
 
 
 def resolve_book_to_skill() -> Path:
-    explicit = os.environ.get("BOOK_TO_SKILL")
-    if explicit:
+    if (explicit := os.environ.get("BOOK_TO_SKILL")):
         return Path(explicit).expanduser()
-    agent_home = Path(
-        os.environ.get("AGENT_HOME")
-        or os.environ.get("HERMES_HOME")
-        or os.path.expanduser("~/.hermes")
-    )
-    agent_candidate = agent_home / "scripts" / "book_to_skill.py"
-    if agent_candidate.exists():
-        return agent_candidate
-    return Path(__file__).resolve().parents[2] / "scripts" / "book_to_skill.py"
+    agent_candidate = resolve_agent_home() / "scripts" / "book_to_skill.py"
+    return agent_candidate if agent_candidate.exists() else Path(__file__).resolve().parents[2] / "scripts" / "book_to_skill.py"
 
 
 def refine_pdf(pdf_path: str, slug: str = "") -> dict:
-    """
-    对 PDF 执行完整精炼管线。
-    
-    Args:
-        pdf_path: PDF 文件路径
-        slug: 输出 slug（默认基于文件名）
-    
-    Returns:
-        {hermes_skill_dir, kmm_notes_dir, chapter_count, engine}
-    """
-    if not os.path.exists(pdf_path):
+    resolved_pdf = str(validate_local_path_for_context(pdf_path))
+    if not os.path.exists(resolved_pdf):
         return {"error": f"文件不存在: {pdf_path}"}
-
-    if slug is None:
-        slug = os.path.splitext(os.path.basename(pdf_path))[0].replace(" ", "-").lower()
-
+    if not slug:
+        slug = os.path.splitext(os.path.basename(resolved_pdf))[0].replace(" ", "-").lower()
     script_path = resolve_book_to_skill()
     if not script_path.exists():
         return {"error": f"book_to_skill script not found: {script_path}"}
-
-    result = subprocess.run(
-        [sys.executable, str(script_path), "all", pdf_path, "--name", slug],
-        capture_output=True, text=True, timeout=120
-    )
-
+    result = subprocess.run([sys.executable, str(script_path), "all", resolved_pdf, "--name", slug], capture_output=True, text=True, timeout=120)
     if result.returncode != 0:
         return {"error": result.stderr or result.stdout}
-
-    return {
-        "hermes_skill_dir": str(HERMES_SKILLS / f"book-{slug}"),
-        "kmm_notes_dir": str(KMM_NOTES / slug),
-        "slug": slug,
-        "output": result.stdout,
-    }
+    return {"hermes_skill_dir": str(_hermes_skills() / f"book-{slug}"), "kmm_notes_dir": str(_kmm_notes() / slug), "slug": slug, "output": result.stdout}
 
 
 def list_refined() -> list:
-    """列出所有已精炼的知识"""
     results = []
-    if HERMES_SKILLS.exists():
-        for d in sorted(HERMES_SKILLS.glob("book-*")):
-            sk = d / "SKILL.md"
-            if sk.exists():
-                with open(sk) as f:
-                    content = f.read()
-                name = d.name.replace("book-", "")
-                desc = ""
-                for line in content.split("\n"):
-                    if "description:" in line:
-                        desc = line.split(":", 1)[-1].strip().strip('"')
-                        break
-                results.append({"slug": name, "type": "hermes-skill", "path": str(d), "description": desc})
-    
-    if KMM_NOTES.exists():
-        for d in sorted(KMM_NOTES.glob("*")):
-            idx = d / "index.md"
-            if idx.exists():
+    skills_dir, notes_dir = _hermes_skills(), _kmm_notes()
+    if skills_dir.exists():
+        for d in sorted(skills_dir.glob("book-*")):
+            if (sk := d / "SKILL.md").exists():
+                desc = next((line.split(":", 1)[-1].strip().strip('"') for line in sk.read_text(encoding="utf-8", errors="replace").splitlines() if "description:" in line), "")
+                results.append({"slug": d.name.removeprefix("book-"), "type": "hermes-skill", "path": str(d), "description": desc})
+    if notes_dir.exists():
+        for d in sorted(notes_dir.glob("*")):
+            if (d / "index.md").exists():
                 results.append({"slug": d.name, "type": "kmm-notes", "path": str(d)})
-    
     return results
 
 
 def glossary_from_notes(slug: str) -> str:
-    """从已精炼笔记提取术语表（框架->实际填充）"""
-    notes_dir = KMM_NOTES / slug
-    glossary_path = notes_dir / "glossary.md"
-    if glossary_path.exists():
-        with open(glossary_path) as f:
-            return f.read()
-    return ""
+    p = _kmm_notes() / slug / "glossary.md"
+    return p.read_text(encoding="utf-8", errors="replace") if p.exists() else ""

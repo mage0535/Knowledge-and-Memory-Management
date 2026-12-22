@@ -8,6 +8,11 @@ SCRIPT_MANIFEST="${AGENT_HOME_ROOT}/scripts/kmm-install-manifest.txt"
 echo "移除知识采集和云同步模块..."
 rm -rf "${AGENT_HOME_ROOT}/knowledge-plugin" 2>/dev/null || true
 for script_name in \
+  kmm_cli.py \
+  kmm_e2e_smoke.py \
+  kmm_health_check.py \
+  kmm_mcp_proxy.py \
+  sensitive_scan.py \
   knowledge_fetch_router.py \
   knowledge_discovery.py \
   lightweight_recall.py \

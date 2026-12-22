@@ -1,7 +1,4 @@
-"""Optional note translation layer for multi-language knowledge rendering.
-
-Env: KMM_TRANSLATE_PROVIDER=openai|anthropic|deepseek, KMM_TRANSLATE_API_KEY
-"""
+"""Optional note translation layer (OpenAI / DeepSeek chat completions)."""
 
 from __future__ import annotations
 
@@ -11,69 +8,34 @@ from urllib.error import URLError
 from urllib.request import Request, urlopen
 
 
+def _translate_chat(url: str, model: str, text: str, target_lang: str) -> str:
+    if not (key := os.environ.get("KMM_TRANSLATE_API_KEY", "")):
+        return text
+    payload = json.dumps({"model": model, "messages": [{"role": "user", "content": f"Translate to {target_lang}. Return only the translation, no explanation:\n\n{text}"}], "temperature": 0.1}).encode("utf-8")
+    try:
+        with urlopen(Request(url, data=payload, headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"}), timeout=30) as r:
+            return json.loads(r.read().decode("utf-8"))["choices"][0]["message"]["content"].strip()
+    except (URLError, TimeoutError, KeyError, json.JSONDecodeError):
+        return text
+
+
+def _translate_openai(text: str, target_lang: str) -> str:
+    return _translate_chat("https://api.openai.com/v1/chat/completions", "gpt-4o-mini", text, target_lang)
+
+
+def _translate_deepseek(text: str, target_lang: str) -> str:
+    ep = os.environ.get("DEEPSEEK_BASE_URL", "https://api.deepseek.com").rstrip("/")
+    return _translate_chat(f"{ep}/v1/chat/completions", "deepseek-chat", text, target_lang)
+
+
 def translate_text(text: str, target_lang: str, source_lang: str = "auto") -> str:
-    provider = os.environ.get("KMM_TRANSLATE_PROVIDER", "")
-    if provider == "openai":
-        return _translate_openai(text, target_lang)
-    if provider == "deepseek":
-        return _translate_deepseek(text, target_lang)
-    return text
+    p = os.environ.get("KMM_TRANSLATE_PROVIDER", "")
+    return _translate_openai(text, target_lang) if p == "openai" else (_translate_deepseek(text, target_lang) if p == "deepseek" else text)
 
 
 def translate_note_content(content: str, target_lang: str = "en", preserve_original: bool = True) -> str:
     if not os.environ.get("KMM_TRANSLATE_API_KEY"):
-        if preserve_original:
-            return content + "\n\n> *Translation not available (set KMM_TRANSLATE_API_KEY)*\n"
-        return content
-
-    lines = content.splitlines()
-    translated = []
-    for line in lines:
-        stripped = line.strip()
-        if not stripped or stripped.startswith("#") or stripped.startswith("```") or stripped.startswith("---"):
-            translated.append(line)
-            continue
-        translated.append(translate_text(stripped, target_lang))
-    result = "\n".join(translated)
-    if preserve_original:
-        result += f"\n\n---\n<details>\n<summary>Original ({target_lang} translated)</summary>\n\n{content}\n</details>\n"
-    return result
-
-
-def _translate_openai(text: str, target_lang: str) -> str:
-    api_key = os.environ.get("KMM_TRANSLATE_API_KEY", "")
-    if not api_key:
-        return text
-    payload = json.dumps({
-        "model": "gpt-4o-mini",
-        "messages": [{"role": "user", "content": f"Translate to {target_lang}. Return only the translation, no explanation:\n\n{text}"}],
-        "temperature": 0.1,
-    }).encode("utf-8")
-    try:
-        req = Request("https://api.openai.com/v1/chat/completions", data=payload,
-                      headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"})
-        with urlopen(req, timeout=30) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-        return data["choices"][0]["message"]["content"].strip()
-    except (URLError, TimeoutError, KeyError, json.JSONDecodeError):
-        return text
-
-
-def _translate_deepseek(text: str, target_lang: str) -> str:
-    api_key = os.environ.get("KMM_TRANSLATE_API_KEY", "")
-    if not api_key:
-        return text
-    endpoint = os.environ.get("DEEPSEEK_BASE_URL", "https://api.deepseek.com")
-    payload = json.dumps({
-        "model": "deepseek-chat",
-        "messages": [{"role": "user", "content": f"Translate to {target_lang}. Return only the translation, no explanation:\n\n{text}"}],
-        "temperature": 0.1,
-    }).encode("utf-8")
-    try:
-        req = Request(f"{endpoint}/v1/chat/completions", data=payload,
-                      headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"})
-        with urlopen(req, timeout=30) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-        return data["choices"][0]["message"]["content"].strip()
-    except (URLError, TimeoutError, KeyError, json.JSONDecodeError):
-        return text
+        return content + "\n\n> *Translation not available (set KMM_TRANSLATE_API_KEY)*\n" if preserve_original else content
+    lines = [ln if (not (s := ln.strip()) or s.startswith(("#", "```", "---"))) else translate_text(s, target_lang) for ln in content.splitlines()]
+    res = "\n".join(lines)
+    return f"{res}\n\n---\n<details>\n<summary>Original ({target_lang} translated)</summary>\n\n{content}\n</details>\n" if preserve_original else res

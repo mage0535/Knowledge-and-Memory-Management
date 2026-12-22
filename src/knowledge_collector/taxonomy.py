@@ -7,20 +7,22 @@ import json
 import os
 from pathlib import Path
 import re
+import threading
 from typing import Any, Callable
+import unicodedata
 
 import yaml
-
 
 INVALID_FILENAME_CHARS_RE = re.compile(r'[\\/:*?"<>|\x00-\x1f]+')
 WHITESPACE_RE = re.compile(r"\s+")
 DEFAULT_TAXONOMY_PATH = Path(__file__).resolve().parents[2] / "configs" / "taxonomy.example.yaml"
+_WIN_RESERVED_NAMES = frozenset({"CON", "PRN", "AUX", "NUL"} | {f"COM{i}" for i in range(1, 10)} | {f"LPT{i}" for i in range(1, 10)})
+_TAXONOMY_LOCK = threading.Lock()
+_TAXONOMY_CACHE: dict[tuple[str, int, int, str, str], "TaxonomyConfig"] = {}
 
 
 @dataclass(frozen=True)
 class CategoryRule:
-    """Single closed-set top-level category rule."""
-
     name: str
     aliases: tuple[str, ...] = ()
     keywords: tuple[str, ...] = ()
@@ -28,8 +30,6 @@ class CategoryRule:
 
 @dataclass
 class TaxonomyConfig:
-    """Closed-set note taxonomy and validation policy."""
-
     version: int = 1
     fallback_category: str = "Other"
     confidence_threshold: float = 0.7
@@ -40,16 +40,10 @@ class TaxonomyConfig:
         return tuple(cat.name for cat in self.categories)
 
     def resolve_name(self, candidate: str) -> str | None:
-        raw = (candidate or "").strip()
-        if not raw:
+        if not (raw := (candidate or "").strip()):
             return None
         lowered = raw.lower()
-        for cat in self.categories:
-            if cat.name == raw or cat.name.lower() == lowered:
-                return cat.name
-            if any(alias.lower() == lowered for alias in cat.aliases):
-                return cat.name
-        return None
+        return next((c.name for c in self.categories if c.name == raw or c.name.lower() == lowered or any(a.lower() == lowered for a in c.aliases)), None)
 
 
 def _default_rules() -> tuple[CategoryRule, ...]:
@@ -63,196 +57,139 @@ def _default_rules() -> tuple[CategoryRule, ...]:
     )
 
 
-_ZH_TO_DEFAULT_KEY = {
-    "专业技术": "technology",
-    "技术": "technology",
-    "社会": "society",
-    "艺术": "art",
-    "音乐": "music",
-    "财经与商业": "finance",
-    "财经": "finance",
-    "其他": "other",
-}
+_ZH_TO_DEFAULT_KEY = {"专业技术": "technology", "技术": "technology", "社会": "society", "艺术": "art", "音乐": "music", "财经与商业": "finance", "财经": "finance", "其他": "other"}
 
 
 def _rule_for_env_category(name: str) -> CategoryRule:
-    lowered = name.strip().lower()
-    mapped = _ZH_TO_DEFAULT_KEY.get(name.strip(), lowered)
-    for preset in _default_rules():
-        if preset.name.lower() == mapped or mapped in preset.aliases:
-            return CategoryRule(name=name, aliases=preset.aliases, keywords=preset.keywords)
-    return CategoryRule(name=name)
+    mapped = _ZH_TO_DEFAULT_KEY.get(name.strip(), name.strip().lower())
+    return next((CategoryRule(name=name, aliases=p.aliases, keywords=p.keywords) for p in _default_rules() if p.name.lower() == mapped or mapped in p.aliases), CategoryRule(name=name))
+
+
+def _cache_store(key: tuple[str, int, int, str, str], cfg: TaxonomyConfig) -> TaxonomyConfig:
+    with _TAXONOMY_LOCK:
+        if len(_TAXONOMY_CACHE) > 32:
+            _TAXONOMY_CACHE.clear()
+        _TAXONOMY_CACHE[key] = cfg
+    return cfg
 
 
 def load_taxonomy(config_path: str | Path | None = None) -> TaxonomyConfig:
-    """Load taxonomy from KMM_TAXONOMY_FILE, KMM_CATEGORIES env, or example config."""
-    env_cats = os.environ.get("KMM_CATEGORIES", "").strip()
-    if env_cats and not config_path and not os.environ.get("KMM_TAXONOMY_FILE"):
-        names = [part.strip() for part in env_cats.split(",") if part.strip()]
-        if names:
+    """Load taxonomy from KMM_TAXONOMY_FILE, KMM_CATEGORIES env, or example config (mtime-cached)."""
+    env_cats, env_file, env_fb = os.environ.get("KMM_CATEGORIES", "").strip(), os.environ.get("KMM_TAXONOMY_FILE", "").strip(), os.environ.get("KMM_FALLBACK_CATEGORY", "").strip()
+    if env_cats and not config_path and not env_file:
+        key = ("env", 0, 0, env_cats, env_fb)
+        with _TAXONOMY_LOCK:
+            if (cached := _TAXONOMY_CACHE.get(key)) is not None:
+                return cached
+        if names := [p.strip() for p in env_cats.split(",") if p.strip()]:
             rules = tuple(_rule_for_env_category(n) for n in names)
-            fallback = os.environ.get("KMM_FALLBACK_CATEGORY", "").strip() or names[-1]
-            if fallback not in names:
-                rules = rules + (_rule_for_env_category(fallback),)
-            return TaxonomyConfig(fallback_category=fallback, categories=rules)
+            fb = env_fb or names[-1]
+            if fb not in names:
+                rules = rules + (_rule_for_env_category(fb),)
+            return _cache_store(key, TaxonomyConfig(fallback_category=fb, categories=rules))
 
-    explicit = Path(config_path or os.environ.get("KMM_TAXONOMY_FILE", "")).expanduser() if (config_path or os.environ.get("KMM_TAXONOMY_FILE")) else None
+    explicit = Path(config_path or env_file).expanduser() if (config_path or env_file) else None
     path = explicit if explicit and explicit.exists() else (DEFAULT_TAXONOMY_PATH if DEFAULT_TAXONOMY_PATH.exists() else None)
     if path is None:
         return TaxonomyConfig(categories=_default_rules())
+    try:
+        st = path.stat()
+        mtime_ns, size = int(st.st_mtime_ns), int(st.st_size)
+    except OSError:
+        mtime_ns, size = 0, 0
+    key = (str(path), mtime_ns, size, env_cats, env_fb)
+    with _TAXONOMY_LOCK:
+        if (cached := _TAXONOMY_CACHE.get(key)) is not None:
+            return cached
 
     raw = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
-    raw_cats = raw.get("categories") or []
-    rules: list[CategoryRule] = []
-    for item in raw_cats:
-        if isinstance(item, str) and item.strip():
-            rules.append(CategoryRule(name=item.strip()))
-        elif isinstance(item, dict) and str(item.get("name", "")).strip():
-            rules.append(
-                CategoryRule(
-                    name=str(item["name"]).strip(),
-                    aliases=tuple(str(a).strip() for a in (item.get("aliases") or []) if str(a).strip()),
-                    keywords=tuple(str(k).strip().lower() for k in (item.get("keywords") or []) if str(k).strip()),
-                )
-            )
-    if not rules:
-        rules = list(_default_rules())
-    names = [r.name for r in rules]
-    fallback = str(raw.get("fallback_category") or names[-1]).strip()
-    if fallback not in names:
-        fallback = names[-1]
-    threshold = float(raw.get("confidence_threshold", 0.7))
-    return TaxonomyConfig(
+    rules_list = [
+        CategoryRule(name=i.strip()) if isinstance(i, str) else CategoryRule(
+            name=str(i["name"]).strip(),
+            aliases=tuple(str(a).strip() for a in (i.get("aliases") or []) if str(a).strip()),
+            keywords=tuple(str(k).strip().lower() for k in (i.get("keywords") or []) if str(k).strip()),
+        )
+        for i in (raw.get("categories") or [])
+        if (isinstance(i, str) and i.strip()) or (isinstance(i, dict) and str(i.get("name", "")).strip())
+    ] or list(_default_rules())
+    names = [r.name for r in rules_list]
+    fb = str(raw.get("fallback_category") or names[-1]).strip()
+    return _cache_store(key, TaxonomyConfig(
         version=int(raw.get("version", 1)),
-        fallback_category=fallback,
-        confidence_threshold=threshold,
-        categories=tuple(rules),
-    )
+        fallback_category=fb if fb in names else names[-1],
+        confidence_threshold=float(raw.get("confidence_threshold", 0.7)),
+        categories=tuple(rules_list),
+    ))
 
 
 def classify_category(
-    title: str,
-    content: str = "",
-    *,
-    requested_category: str | None = None,
+    title: str, content: str = "", *, requested_category: str | None = None,
     llm_fn: Callable[[str, str, tuple[str, ...]], tuple[str, float] | dict[str, Any] | str] | None = None,
     config: TaxonomyConfig | None = None,
 ) -> tuple[str, float, str]:
-    """Classify into a closed-set category, returning (category, confidence, method)."""
     cfg = config or load_taxonomy()
-
     if requested_category is not None and str(requested_category).strip():
-        resolved = cfg.resolve_name(str(requested_category))
-        if not resolved:
-            raise ValueError(
-                f"Unsupported category {requested_category!r}; allowed categories: {list(cfg.allowed_names)}"
-            )
+        if not (resolved := cfg.resolve_name(str(requested_category))):
+            raise ValueError(f"Unsupported category {requested_category!r}; allowed categories: {list(cfg.allowed_names)}")
         return resolved, 1.0, "explicit"
 
     if llm_fn is not None:
         try:
             verdict = llm_fn(title, content[:4000], cfg.allowed_names)
-            cat_raw = ""
-            conf = 0.0
-            if isinstance(verdict, tuple) and len(verdict) >= 2:
-                cat_raw, conf = str(verdict[0]), float(verdict[1])
-            elif isinstance(verdict, dict):
-                cat_raw = str(verdict.get("category") or "")
-                conf = float(verdict.get("confidence", 0.0))
-            elif isinstance(verdict, str):
-                parsed = json.loads(verdict)
-                cat_raw = str(parsed.get("category") or "")
-                conf = float(parsed.get("confidence", 0.0))
-            resolved = cfg.resolve_name(cat_raw)
-            if resolved and conf >= cfg.confidence_threshold:
+            parsed = json.loads(verdict) if isinstance(verdict, str) else verdict
+            cat_raw, conf = (str(parsed[0]), float(parsed[1])) if isinstance(parsed, tuple) and len(parsed) >= 2 else (str(parsed.get("category") or ""), float(parsed.get("confidence", 0.0)))
+            if (resolved := cfg.resolve_name(cat_raw)) and conf >= cfg.confidence_threshold:
                 return resolved, round(min(conf, 1.0), 2), "llm"
         except Exception:
             pass
 
-    title_l = (title or "").lower()
-    body_l = (content or "")[:12000].lower()
-    scores: list[tuple[float, str]] = []
+    title_l, body_l = (title or "").lower(), (content or "")[:12000].lower()
+    scores = []
     for rule in cfg.categories:
         if rule.name == cfg.fallback_category or not rule.keywords:
             continue
-        score = 0.0
-        for kw in rule.keywords:
-            kw_l = kw.lower()
-            if kw_l in title_l:
-                score += 3.0
-            elif kw_l in body_l:
-                hits = min(body_l.count(kw_l), 3)
-                score += 1.0 + 0.25 * (hits - 1)
+        score = sum(3.0 if kw.lower() in title_l else (1.0 + 0.25 * (min(body_l.count(kw.lower()), 3) - 1) if kw.lower() in body_l else 0.0) for kw in rule.keywords)
         if score > 0:
             scores.append((score, rule.name))
-
     scores.sort(key=lambda item: (-item[0], item[1]))
     if not scores:
         return cfg.fallback_category, 0.3, "fallback"
-
     top_score, top_cat = scores[0]
-    second_score = scores[1][0] if len(scores) > 1 else 0.0
-    total = sum(s for s, _ in scores)
-    margin = (top_score - second_score) / max(top_score, 1.0)
-    confidence = round(min(0.98, 0.55 + 0.25 * (top_score / max(total, 1.0)) + 0.2 * margin + 0.05 * min(top_score, 4.0)), 2)
-    if top_score < 2.0 or confidence < cfg.confidence_threshold:
-        return cfg.fallback_category, confidence, "fallback_low_confidence"
-    return top_cat, confidence, "keywords"
+    second = scores[1][0] if len(scores) > 1 else 0.0
+    conf = round(min(0.98, 0.55 + 0.25 * (top_score / max(sum(s for s, _ in scores), 1.0)) + 0.2 * ((top_score - second) / max(top_score, 1.0)) + 0.05 * min(top_score, 4.0)), 2)
+    return (cfg.fallback_category, conf, "fallback_low_confidence") if (top_score < 2.0 or conf < cfg.confidence_threshold) else (top_cat, conf, "keywords")
 
 
-def resolve_category_with_suggestion(
-    title: str,
-    content: str = "",
-    *,
-    requested_category: str | None = None,
-    suggested_category: Any = None,
-    config: TaxonomyConfig | None = None,
-) -> tuple[str, float, str]:
-    """Classify via rules first, falling back to an allowlisted LLM category suggestion when needed."""
+def resolve_category_with_suggestion(title: str, content: str = "", *, requested_category: str | None = None, suggested_category: Any = None, config: TaxonomyConfig | None = None) -> tuple[str, float, str]:
     cfg = config or load_taxonomy()
-    chosen_cat, cat_conf, cat_method = classify_category(
-        title,
-        content,
-        requested_category=requested_category,
-        config=cfg,
-    )
-    if not requested_category and suggested_category and chosen_cat == cfg.fallback_category:
-        resolved_llm = cfg.resolve_name(str(suggested_category))
-        if resolved_llm and resolved_llm != cfg.fallback_category:
+    cat, conf, method = classify_category(title, content, requested_category=requested_category, config=cfg)
+    if not requested_category and suggested_category and cat == cfg.fallback_category:
+        if (resolved_llm := cfg.resolve_name(str(suggested_category))) and resolved_llm != cfg.fallback_category:
             return resolved_llm, 0.8, "llm"
-    return chosen_cat, cat_conf, cat_method
+    return cat, conf, method
 
 
 def sanitize_topic_name(name: str, *, max_len: int = 80) -> str:
-    """Normalize a topic name into a safe single directory/file basename."""
-    raw = (name or "").strip()
+    raw = unicodedata.normalize("NFC", (name or "").strip())
     if ".." in Path(raw).parts or raw in {".", ".."}:
         raise ValueError(f"Invalid topic name containing path traversal: {name!r}")
-    raw = INVALID_FILENAME_CHARS_RE.sub("-", raw)
-    raw = WHITESPACE_RE.sub(" ", raw).strip(" .-_\t")
+    raw = WHITESPACE_RE.sub(" ", INVALID_FILENAME_CHARS_RE.sub("-", raw)).strip(" .-_\t")
     if raw.lower().endswith(".md"):
         raw = raw[:-3].strip(" .-_\t")
     if len(raw) > max_len:
         raw = raw[:max_len].strip(" .-_\t")
+    if raw.split(".", 1)[0].upper() in _WIN_RESERVED_NAMES:
+        raw = f"{raw[: max(1, max_len - 5)]}_note"
     if not raw or raw in {".", ".."}:
         raise ValueError(f"Empty or unsafe topic name: {name!r}")
     return raw
 
 
-def resolve_obsidian_note_path(
-    notes_root: Path,
-    category: str,
-    topic: str,
-    *,
-    config: TaxonomyConfig | None = None,
-) -> tuple[Path, Path]:
-    """Resolve and validate <notes_root>/<category>/<topic>/<topic>.md."""
+def resolve_obsidian_note_path(notes_root: Path, category: str, topic: str, *, config: TaxonomyConfig | None = None) -> tuple[Path, Path]:
     cfg = config or load_taxonomy()
-    canonical_cat = cfg.resolve_name(category)
-    if not canonical_cat:
+    if not (canonical_cat := cfg.resolve_name(category)):
         raise ValueError(f"Category {category!r} is not in allowlist {list(cfg.allowed_names)}")
-    clean_topic = sanitize_topic_name(topic)
-    root_resolved = notes_root.resolve()
+    clean_topic, root_resolved = sanitize_topic_name(topic), notes_root.resolve()
     note_dir = (root_resolved / canonical_cat / clean_topic).resolve()
     note_path = (note_dir / f"{clean_topic}.md").resolve()
     if not note_path.is_relative_to(root_resolved):
@@ -265,29 +202,19 @@ def parse_allowed_remote_prefixes(raw: str | None = None) -> tuple[str, ...]:
     return tuple(p.strip().rstrip("/") for p in value.split(",") if p.strip())
 
 
-def validate_remote_target(
-    remote_target: str,
-    *,
-    allowed_prefixes: list[str] | tuple[str, ...] | None = None,
-) -> str:
-    """Validate rclone remote:path against traversal, bad characters, and optional allowlist."""
-    target = (remote_target or "").strip()
-    remote_name, sep, remote_path = target.partition(":")
+def validate_remote_target(remote_target: str, *, allowed_prefixes: list[str] | tuple[str, ...] | None = None) -> str:
+    remote_name, sep, remote_path = (remote_target or "").strip().partition(":")
     if not sep or not remote_name:
         raise ValueError(f"remote target must be formatted like 'remote:path', got: {remote_target!r}")
     if any(bad in remote_name for bad in ('"', "'", "/", "\\", " ")):
         raise ValueError(f"invalid remote name: {remote_name!r}")
     raw_sub = remote_path.replace("\\", "/")
-    has_leading_slash = raw_sub.startswith("/")
-    normalized_path = raw_sub.strip("/")
-    segments = [seg for seg in normalized_path.split("/") if seg]
-    if any(seg in {".", ".."} or '"' in seg for seg in segments):
+    norm = raw_sub.strip("/")
+    if any(seg in {".", ".."} or '"' in seg for seg in norm.split("/") if seg):
         raise ValueError(f"unsafe remote path segments in {remote_target!r}")
-    prefix = "/" if has_leading_slash else ""
-    canonical = f"{remote_name}:{prefix}{normalized_path}" if normalized_path else f"{remote_name}:{prefix}"
-
+    prefix = "/" if raw_sub.startswith("/") else ""
+    canonical = f"{remote_name}:{prefix}{norm}" if norm else f"{remote_name}:{prefix}"
     prefixes = tuple(p.strip().rstrip("/") for p in allowed_prefixes) if allowed_prefixes is not None else parse_allowed_remote_prefixes()
-    if prefixes:
-        if not any(canonical == p or canonical.startswith(f"{p}/") for p in prefixes):
-            raise ValueError(f"Unauthorized cloud remote target {canonical!r}; allowed prefixes: {list(prefixes)}")
+    if prefixes and not any(canonical == p or canonical.startswith(f"{p}/") for p in prefixes):
+        raise ValueError(f"Unauthorized cloud remote target {canonical!r}; allowed prefixes: {list(prefixes)}")
     return canonical

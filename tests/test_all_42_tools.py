@@ -66,13 +66,13 @@ def test_web_collect_web(monkeypatch, tmp_path: Path):
 
 
 def test_web_tools_inventory():
-    from knowledge_collector.tools_inventory import TOOLS, get_tool_count
-    stats = get_tool_count()
-    assert stats["total"] >= 42, f"Expected 42+ tools, got {stats['total']}"
-    assert stats["production"] >= 17
-    cats = stats["by_category"]
-    for category, count in {"web": 9, "video": 12, "document": 9, "article": 7, "analysis": 7, "retrieval": 6, "sync": 4, "refinement": 4, "devops": 5}.items():
-        assert cats.get(category, 0) >= count, f"Category {category}: expected >= {count}, got {cats.get(category, 0)}"
+    from knowledge_collector.channels import CHANNEL_REGISTRY
+    from knowledge_collector.parse_router import ENGINE_REGISTRY
+    from mcp_server import TOOLS
+
+    assert len(CHANNEL_REGISTRY) == 10
+    assert len(ENGINE_REGISTRY) >= 5
+    assert len(TOOLS) == 13
 
 
 def test_web_browser_fetch_class():
@@ -98,8 +98,9 @@ def test_video_platform_detect():
 
 
 def test_video_adapter_framework_import():
-    from knowledge_collector.video_adapter import VideoAdapter, VideoMetadata, VideoContent, resolve_video_adapter
-    assert VideoAdapter.platform == "generic"
+    from knowledge_collector.video import CN_DIRECT_PLATFORMS, SUPPORTED_PLATFORMS
+    assert len(SUPPORTED_PLATFORMS) >= 5
+    assert {"bilibili", "douyin", "kuaishou"} <= CN_DIRECT_PLATFORMS
 
 
 # ── Document/OCR (10 tools) ──
@@ -171,9 +172,10 @@ def test_article_collect_routes_to_channels(monkeypatch):
 # ── Analysis (7 tools) ──
 
 def test_analysis_tool_count():
-    from knowledge_collector.tools_inventory import TOOLS
-    analysis_tools = [n for n, i in TOOLS.items() if i.get("category") == "analysis" and i.get("status") == "production"]
-    assert len(analysis_tools) >= 4
+    from knowledge_collector.analysis import analyze_material, extract_relations
+    from knowledge_collector.llm_analyzer import LlmKnowledgeAnalyzer
+    assert callable(analyze_material) and callable(extract_relations)
+    assert hasattr(LlmKnowledgeAnalyzer, "analyze")
 
 
 def test_analysis_zh_real_content(tmp_path: Path):

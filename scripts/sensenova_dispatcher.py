@@ -10,66 +10,36 @@ from pathlib import Path
 import subprocess
 import sys
 
-
-AGENT_HOME = Path(
-    os.environ.get("AGENT_HOME")
-    or os.environ.get("HERMES_HOME")
-    or os.path.expanduser("~/.hermes")
-)
+AGENT_HOME = Path(os.environ.get("AGENT_HOME") or os.environ.get("HERMES_HOME") or os.path.expanduser("~/.hermes"))
 SKILLS_DIR = Path(os.environ.get("KMM_SKILLS_DIR", str(AGENT_HOME / "skills")))
 SCRIPTS_DIR = Path(os.environ.get("KMM_SCRIPT_DIR", str(AGENT_HOME / "scripts")))
+_SKILL_MAP = {"search": ("sensenova-sn-search-academic", "arxiv_search.py"), "wikipedia": ("sensenova-sn-search-academic", "wikipedia_search.py"), "reddit": ("sensenova-sn-search-social-en", "reddit_search.py"), "github": ("sensenova-sn-search-code", "github_search.py")}
 
 
 def find_skill_script(command: str) -> Path | None:
     if command in {"pdf", "ppt", "word"}:
-        candidate = SCRIPTS_DIR / "doc_parse_router.py"
-        return candidate if candidate.exists() else None
-    skill_map = {
-        "search": ("sensenova-sn-search-academic", "arxiv_search.py"),
-        "wikipedia": ("sensenova-sn-search-academic", "wikipedia_search.py"),
-        "reddit": ("sensenova-sn-search-social-en", "reddit_search.py"),
-        "github": ("sensenova-sn-search-code", "github_search.py"),
-    }
-    skill_name, script_name = skill_map[command]
-    for candidate in (
-        SKILLS_DIR / skill_name / "scripts" / script_name,
-        SKILLS_DIR / skill_name / script_name,
-    ):
-        if candidate.exists():
-            return candidate
-    return None
+        return c if (c := SCRIPTS_DIR / "kmm_cli.py").exists() else None
+    skill, script = _SKILL_MAP[command]
+    return next((c for c in (SKILLS_DIR / skill / "scripts" / script, SKILLS_DIR / skill / script) if c.exists()), None)
 
 
 def dispatch(command: str, argument: str | None) -> dict:
-    script_path = find_skill_script(command)
-    if script_path is None:
+    if (sp := find_skill_script(command)) is None:
         return {"ok": False, "error": f"script not found for command: {command}"}
-    if command in {"pdf", "ppt", "word"}:
-        cmd = [sys.executable, str(script_path), argument or "", "--json"]
-    else:
-        cmd = [sys.executable, str(script_path)]
-        if argument:
-            cmd.append(argument)
+    cmd = [sys.executable, str(sp), "parse", argument or "", "--json"] if command in {"pdf", "ppt", "word"} else [sys.executable, str(sp), *([argument] if argument else [])]
     try:
-        result = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
     except (subprocess.TimeoutExpired, FileNotFoundError) as exc:
         return {"ok": False, "error": str(exc)}
-    return {
-        "ok": result.returncode == 0,
-        "command": command,
-        "script": str(script_path),
-        "stdout": result.stdout,
-        "stderr": result.stderr,
-        "returncode": result.returncode,
-    }
+    return {"ok": r.returncode == 0, "command": command, "script": str(sp), "stdout": r.stdout, "stderr": r.stderr, "returncode": r.returncode}
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser()
-    parser.add_argument("command", choices=("pdf", "ppt", "word", "search", "wikipedia", "reddit", "github"))
-    parser.add_argument("argument", nargs="?")
-    args = parser.parse_args()
-    print(json.dumps(dispatch(args.command, args.argument), ensure_ascii=False, indent=2))
+    p = argparse.ArgumentParser()
+    p.add_argument("command", choices=("pdf", "ppt", "word", "search", "wikipedia", "reddit", "github"))
+    p.add_argument("argument", nargs="?")
+    a = p.parse_args()
+    print(json.dumps(dispatch(a.command, a.argument), ensure_ascii=False, indent=2))
     return 0
 
 

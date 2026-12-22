@@ -7,7 +7,7 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-blue)](https://www.python.org/)
-[![Version 0.3.0](https://img.shields.io/badge/Version-0.3.0-blue)](plugin.yaml)
+[![Version 0.4.0](https://img.shields.io/badge/Version-0.4.0-blue)](plugin.yaml)
 [![yt-dlp 2026.12](https://img.shields.io/badge/yt--dlp-2026.12-green)](https://github.com/yt-dlp/yt-dlp)
 [![PRs Welcome](https://img.shields.io/badge/PRs-welcome-brightgreen)](https://github.com/mage0535/Knowledge-and-Memory-Management/pulls)
 
@@ -15,12 +15,17 @@
 
 ---
 
-## v0.3.0 核心升级亮点
+## v0.4.0 核心升级亮点
 
-- **统一全模态流水线 (`ingest_link`)**：输入任意网页/社交/论文/视频/文档链接 → 优先匹配专用渠道适配器（**X/Twitter 含 X 长文、GitHub、知乎官方 JSON API、掘金、arXiv、Reddit（无 Cookie AnySearch 提取 + Arctic Shift/PullPush 归档回落，可选 OAuth2/Cookie）、Hacker News、微信公众号、CSDN、小红书**）或 `trafilatura`/`readability`/`curl_cffi`/Scrapling/`r.jina.ai` 采集正文（自动拦截 JS 空壳与反爬验证页）→ 视频支持 **YouTube / B站 / 抖音 / TikTok / 快手**（含短链解析、国内直连与海外代理分流、`ALL_PROXY`/`HTTPS_PROXY` 透传、`--js-runtimes node`、抖音无 Cookie H5 `iesdouyin.com` Safari iOS 模拟与无水印直链、快手 `visionVideoDetail` GraphQL 兜底、`curl_cffi` 流式媒体下载、字幕与 `faster-whisper` 离线优先 ASR、可选关键帧 RapidOCR）→ 引用/参考链 depth-1 展开 → 本地 `[[双向链接]]` 与联网延伸 → Map-Reduce 精炼。
-- **封闭式分类与路径安全 (`taxonomy.py`)**：支持通过 `KMM_TAXONOMY_FILE`（模板见 `configs/taxonomy.example.yaml`）配置固定一级分类白名单，规范化输出 `<notes_root>/<Category>/<Topic>/<Topic>.md`，并通过 `KMM_ALLOWED_REMOTE_PREFIXES` 严格拦截未授权云盘路径。
-- **Docling + RapidOCR + Trafilatura + Scrapling 集成**：网页默认 `output_format="markdown", include_links=True` 保留原始引用；文档路由优先 `docling` 处理复杂与扫描 PDF（仅缓存成功解析结果）。
-- **完整 MCP v2 & 本地 HTTP 服务 (`src/http_service.py` + `scripts/kmm_mcp_proxy.py`)**：支持完整 MCP `initialize` / `tools/list` / `tools/call`（13 个工具），并提供带 Bearer Token 鉴权的 loopback HTTP 服务供多智能体与沙箱工作台共享调用。
+- **性能重构与增量索引 (`notes_rag/index.py` + `pipeline.py`)**：
+  - 新增增量 SQLite WAL + FTS5 本地笔记索引，索引库默认落盘于 `notes_root` 上级目录（`.kmm_fts.sqlite3`，不污染笔记目录，OneDrive/rclone 不会同步数据库文件），配合 `invalidate_notes_index` 写后即时失效与 `contextlib.closing` 确定性连接释放。
+  - 200 条合成笔记基准实测：FTS5 热检索均值 `1.219 ms`（对比朴素扫描 `2.381 ms`）；命中 `KMM_EXTRACT_CACHE_TTL` 有界 URL 抽取缓存后，单条入库由 `54.84 ms` 降至 `1.39 ms`（`39.3x` 提速）。
+  - 全局复用 `requests.Session` 连接池、`mtime` 缓存分类与 Cookie 配置、`rclone` 可用性缓存、`ThreadPoolExecutor` 并发合成（引用展开 + LLM/规则分析 + 本地/联网延伸）以及 30 秒 Hindsight/gbrain 侧车熔断器。
+- **企业级安全与边界加固**：
+  - 全链路 SSRF 防护（`validate_public_url` + 最多 7 跳手工重定向校验，拒绝私网/回环/CGNAT/元数据目标，同时兼容环境变量代理场景）。
+  - HTTP 上下文强制本地路径隔离（`KMM_ALLOWED_LOCAL_ROOTS` 白名单校验）与 `domains` 路径穿越拦截；`src/http_service.py` 默认 fail-closed Bearer Token 鉴权；`os.replace` 原子写盘、Obsidian 重名主题哈希避让、Windows 保留文件名过滤与 Unicode NFC 规范化；Whisper/OAuth 缓存线程锁、流式下载字节上限、DuckDuckGo 跳转解包与 LLM 回落原因审计（`llm_fallback_reason`）。
+- **约 50% 代码精简与统一 CLI (`scripts/kmm_cli.py`)**：`src/` 与 `scripts/` Python 代码由 `13,008` 行（67 个文件）收敛精简至 `6,678` 行（52 个 `.py` 文件，`-48.7%`），100% 保留全部全模态采集、10 大渠道、5 大视频平台（无 Cookie 优先 + 可选 Cookie）与 13 个 MCP 工具能力；并将 10 个独立运维/解析/召回/索引/gbrain/蒸馏脚本收口至统一子命令入口 `scripts/kmm_cli.py`。
+- **完整全模态流水线 (`ingest_link`)**：输入任意网页/社交/论文/视频/文档链接 → 10 个专用渠道适配器（**X/Twitter 含 X 长文、GitHub、知乎官方 JSON API、掘金、arXiv、Reddit 无 Cookie AnySearch + Arctic Shift/PullPush、Hacker News、微信公众号、CSDN、小红书**）或 `trafilatura`/`readability`/`curl_cffi`/Scrapling/`r.jina.ai` 采集正文（自动拦截 JS 空壳与反爬验证页）→ 视频支持 **YouTube / B站 / 抖音 / TikTok / 快手**（短链解析、国内直连与海外代理分流、`--js-runtimes node`、抖音无 Cookie `iesdouyin.com` H5、快手 GraphQL、`curl_cffi` 流式下载、字幕与 `faster-whisper` ASR、可选关键帧 RapidOCR）→ depth-1 引用展开 → 本地 `[[双向链接]]` 与联网延伸 → 封闭式 `<notes_root>/<Category>/<Topic>/<Topic>.md` 归档。
 
 ---
 
@@ -123,10 +128,10 @@ web_search / web_extract / NLI 事实核查 / 评论摘要 / 新闻丰富 / 关�
 
 | 工具 | 能力 | 说明 |
 |------|------|------|
-| **knowledge_discovery** | ⭐⭐⭐⭐⭐ | 每周日自动扫描 OneDrive→本地→gbrain 录入 |
-| **lightweight_recall** | ⭐⭐⭐⭐⭐ | 三层跨层召回（FTS5 + Hindsight语义 + gbrain关键词） |
+| **kmm_cli (unified CLI)** | ⭐⭐⭐⭐⭐ | 统一收口 `recall`/`parse`/`analyze`/`fetch`/`book-index`/`gbrain-orphans`/`gbrain-compact`/`distill`/`shadow-compare`/`gray-validate`（替代 10 个旧独立脚本） |
+| **knowledge_discovery** | ⭐⭐⭐⭐⭐ | 扫描本地新笔记 → gbrain 录入 |
 | **onedrive_bidirectional_sync** | ⭐⭐⭐⭐⭐ | OneDrive 双向增量同步（每4小时） |
-| **nightly_maintenance** | ⭐⭐⭐⭐⭐ | 凌晨维护母脚本（含知识发现+孤页链接+compact） |
+| **nightly_maintenance** | ⭐⭐⭐⭐⭐ | 凌晨维护母脚本（调用 `knowledge_discovery`、`onedrive_bidirectional_sync` 与 `kmm_cli recall`） |
 
 ### 📚 知识精炼（6 工具）
 
@@ -218,17 +223,19 @@ python3 $AGENT_HOME/scripts/book_cache_manager.py cache book.pdf
 # → 自动触发 book_to_skill.py all → Skill + KMM 笔记
 ```
 
-### 4. 知识检索
+### 4. 知识检索与统一 CLI
 
 ```bash
-# 三层召回（FTS5 + Hindsight + gbrain）
-python3 $AGENT_HOME/scripts/lightweight_recall.py --query "Agent 记忆系统设计" --limit 10
+# 三层召回（外置 WAL+FTS5 + state.db + Hindsight + gbrain）
+python3 $AGENT_HOME/scripts/kmm_cli.py recall --query "Agent 记忆系统设计" --limit 10
+
+# 文档路由解析 / 知识分析 / 书籍索引检索
+python3 $AGENT_HOME/scripts/kmm_cli.py parse report.pdf --json
+python3 $AGENT_HOME/scripts/kmm_cli.py analyze ./source.md --markdown
+python3 $AGENT_HOME/scripts/kmm_cli.py book-index search "guide"
 
 # gbrain 语义搜索
 gbrain search "知识图谱构建" --limit 5
-
-# 笔记全文搜索
-python3 $AGENT_HOME/scripts/ripgrep_kb_scan.py "深度学习"
 ```
 
 ### 5. 知识发现（自动化）
@@ -364,7 +371,7 @@ knowledge-discovery（自动化）
 | `AnySearchClient.extract_detail(url)` | 提取结构化网页/Reddit 内容（返回 `{url, title, content}`） |
 | `AnySearchClient.extract(url)` | 提取清洗后的纯 Markdown 正文 |
 
-### 7. HTTP + MCP 多端共享服务 (v0.3.0)
+### 7. HTTP + MCP 多端共享服务 (v0.4.0)
 
 ```bash
 # 启动带 Bearer Token 鉴权的统一后端服务
@@ -384,6 +391,9 @@ KMM_SERVICE_URL=http://127.0.0.1:18860 KMM_SERVICE_TOKEN_FILE=/path/to/bearer.ke
 |----------|------|
 | `KMM_TAXONOMY_FILE` / `KMM_CATEGORIES` | 封闭式分类白名单配置 |
 | `KMM_ALLOWED_REMOTE_PREFIXES` / `KMM_SYNC_REMOTE` | 云盘同步白名单前缀与默认目标 |
+| `KMM_ALLOWED_LOCAL_ROOTS` | HTTP 服务模式下允许读取本地文档的根目录白名单 |
+| `KMM_EXTRACT_CACHE_TTL` | 管线 URL 抽取结果的内存有界 TTL 缓存秒数 |
+| `KMM_SERVICE_TOKEN` / `KMM_SERVICE_TOKEN_FILE` | `http_service.py` Bearer 鉴权密钥（fail-closed） |
 | `KMM_VIDEO_PROXY` / `KMM_CN_VIDEO_PROXY` | 海外视频（YouTube/TikTok）与国内视频（B站/抖音/快手，默认直连）分流代理 |
 | `KMM_REDDIT_PROXY` | Reddit 专用代理（未设置时部分路径可复用 `KMM_VIDEO_PROXY`） |
 | `ANYSEARCH_API_KEY` | 启用 AnySearch 垂直检索与无 Cookie 网页/Reddit 实时提取 |
@@ -394,6 +404,12 @@ KMM_SERVICE_URL=http://127.0.0.1:18860 KMM_SERVICE_TOKEN_FILE=/path/to/bearer.ke
 ---
 
 ## 更新日志
+
+### 2026-12-22 (v0.4.0 性能架构、安全加固与代码精简重构)
+
+- **性能与增量检索重构**：新增 `src/notes_rag/index.py`（SQLite WAL + FTS5 外置 `.kmm_fts.sqlite3`，置于 `notes_root` 上级目录以免触发云同步），搭配写后即时失效与 `contextlib.closing` 连接释放；在 200 条合成笔记基准下，FTS5 热检索均值 `1.219 ms`（对比朴素扫描 `2.381 ms`），命中 `KMM_EXTRACT_CACHE_TTL` 有界缓存后入库耗时由 `54.84 ms` 降至 `1.39 ms`（`39.3x` 提速）。并完成 `ThreadPoolExecutor` 并发合成、`requests.Session` 连接池、`mtime` 分类/Cookie 缓存、`rclone` 探测缓存与 30s 侧车熔断器。
+- **全链路安全与边界修复**：统一 `validate_public_url` SSRF 校验（覆盖手工 7 跳重定向并兼容代理环境变量）、HTTP 本地路径白名单隔离（`KMM_ALLOWED_LOCAL_ROOTS`）、`http_service.py` fail-closed Bearer 鉴权、`domains` 路径穿越检查、`os.replace` 原子写盘 + Obsidian 重名防冲突、Windows 保留文件名后缀与 NFC 规范化、Whisper/OAuth 线程锁、HTTP 流式字节上限、DuckDuckGo 跳转解包与 LLM 回落原因落盘（`llm_fallback_reason`）。
+- **代码收敛至 `-48.7%` LOC**：删除 13 个冗余/僵死脚本与模块，`src/` + `scripts/` 收敛至 `6,678` 行 Python 代码（52 个 `.py` 文件，原 `13,008` 行 / 67 个文件），并将 10 个独立运维工具收敛为统一入口 `scripts/kmm_cli.py`；隔离环境全量测试 `141 passed`、端到端冒烟 `ok: true`、`sensitive_scan.py` 全量通过。
 
 ### 2026-12-22 (v0.3.x 多渠道与知识视频增强)
 

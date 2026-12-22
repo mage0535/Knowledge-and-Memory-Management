@@ -1,60 +1,22 @@
-"""Outbound reference & citation extraction and depth-1 expansion."""
+"""Outbound reference & citation extraction and deadline-bounded depth-1 expansion."""
 
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 import re
+import time
 from typing import Any
 from urllib.parse import urljoin, urlparse
 
+from .channels._http import validate_public_url
 
 MARKDOWN_LINK_RE = re.compile(r"\[([^\]]{1,160})\]\((https?://[^)\s<>\"']+)\)")
 RAW_URL_RE = re.compile(r"https?://[^\s<>()\"'\]]+")
-
-IGNORE_EXTENSIONS = {
-    ".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".ico", ".bmp",
-    ".css", ".js", ".mjs", ".woff", ".woff2", ".ttf", ".eot",
-    ".mp4", ".mp3", ".wav", ".m4a", ".webm", ".zip", ".tar", ".gz",
-}
-
-NOISE_DOMAINS = {
-    "doubleclick.net",
-    "googletagmanager.com",
-    "google-analytics.com",
-    "googlesyndication.com",
-    "facebook.com",
-    "connect.facebook.net",
-    "platform.twitter.com",
-    "static.ads-twitter.com",
-    "t.co",
-    "bit.ly",
-    "beian.miit.gov.cn",
-    "icp.chinaz.com",
-}
-
-NOISE_PATH_KEYWORDS = (
-    "/login", "/signin", "/signup", "/register", "/auth",
-    "/share", "/sharer", "/intent/tweet", "/privacy", "/terms",
-    "/cookie", "/favicon", "/ads/", "/analytics", "/tracking",
-)
-
-HIGH_SIGNAL_DOMAINS = (
-    "arxiv.org",
-    "github.com",
-    "huggingface.co",
-    "doi.org",
-    "docs.",
-    "developer.",
-    "wikipedia.org",
-    "openai.com",
-    "anthropic.com",
-    "pytorch.org",
-    "python.org",
-    "nature.com",
-    "acm.org",
-    "ieee.org",
-)
+IGNORE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".ico", ".bmp", ".css", ".js", ".mjs", ".woff", ".woff2", ".ttf", ".eot", ".mp4", ".mp3", ".wav", ".m4a", ".webm", ".zip", ".tar", ".gz"}
+NOISE_DOMAINS = {"doubleclick.net", "googletagmanager.com", "google-analytics.com", "googlesyndication.com", "facebook.com", "connect.facebook.net", "platform.twitter.com", "static.ads-twitter.com", "t.co", "bit.ly", "beian.miit.gov.cn", "icp.chinaz.com"}
+NOISE_PATH_KEYWORDS = ("/login", "/signin", "/signup", "/register", "/auth", "/share", "/sharer", "/intent/tweet", "/privacy", "/terms", "/cookie", "/favicon", "/ads/", "/analytics", "/tracking")
+HIGH_SIGNAL_DOMAINS = ("arxiv.org", "github.com", "huggingface.co", "doi.org", "docs.", "developer.", "wikipedia.org", "openai.com", "anthropic.com", "pytorch.org", "python.org", "nature.com", "acm.org", "ieee.org")
 
 
 def _canonical_url(url: str, base_url: str = "") -> str:
@@ -63,56 +25,36 @@ def _canonical_url(url: str, base_url: str = "") -> str:
         return ""
     if base_url and not raw.startswith(("http://", "https://")):
         raw = urljoin(base_url, raw)
-    parsed = urlparse(raw)
-    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
-        return ""
-    clean = parsed._replace(fragment="").geturl()
-    return clean
+    p = urlparse(raw)
+    return p._replace(fragment="").geturl() if p.scheme in {"http", "https"} and p.netloc else ""
 
 
 def _is_noise_url(url: str, source_url: str = "") -> bool:
-    parsed = urlparse(url)
-    host = parsed.netloc.lower()
-    if any(host == d or host.endswith(f".{d}") for d in NOISE_DOMAINS):
+    try:
+        validate_public_url(url, check_dns=False)
+    except ValueError:
         return True
-    suffix = Path(parsed.path).suffix.lower()
-    if suffix in IGNORE_EXTENSIONS:
+    p = urlparse(url)
+    host = p.netloc.lower()
+    if any(host == d or host.endswith(f".{d}") for d in NOISE_DOMAINS) or Path(p.path).suffix.lower() in IGNORE_EXTENSIONS or any(t in p.path.lower() for t in NOISE_PATH_KEYWORDS):
         return True
-    path_l = parsed.path.lower()
-    if any(tok in path_l for tok in NOISE_PATH_KEYWORDS):
+    if source_url and (s := urlparse(source_url)).netloc == p.netloc and s.path.rstrip("/") == p.path.rstrip("/"):
         return True
-    if source_url:
-        src = urlparse(source_url)
-        if src.netloc == parsed.netloc and src.path.rstrip("/") == parsed.path.rstrip("/"):
-            return True
     return False
 
 
 def _score_candidate(url: str, anchor: str, source_url: str) -> float:
-    parsed = urlparse(url)
-    host = parsed.netloc.lower()
-    score = 1.0
-    if any(sig in host for sig in HIGH_SIGNAL_DOMAINS):
-        score += 3.0
-    if anchor and len(anchor.strip()) >= 4 and not anchor.strip().startswith("http"):
-        score += 1.0
-    if source_url and urlparse(source_url).netloc.lower() != host:
-        score += 0.8
-    if parsed.path.lower().endswith(".pdf"):
-        score += 1.0
-    if len(parsed.path.strip("/")) == 0:
-        score -= 0.7
+    p = urlparse(url)
+    host = p.netloc.lower()
+    score = 1.0 + (3.0 if any(sig in host for sig in HIGH_SIGNAL_DOMAINS) else 0.0)
+    score += 1.0 if (anchor and len(anchor.strip()) >= 4 and not anchor.strip().startswith("http")) else 0.0
+    score += 0.8 if (source_url and urlparse(source_url).netloc.lower() != host) else 0.0
+    score += 1.0 if p.path.lower().endswith(".pdf") else 0.0
+    score -= 0.7 if len(p.path.strip("/")) == 0 else 0.0
     return round(score, 2)
 
 
-def extract_candidate_citations(
-    content: str,
-    *,
-    raw_links: list[dict[str, str]] | None = None,
-    source_url: str = "",
-    max_refs: int = 5,
-) -> list[dict[str, Any]]:
-    """Extract, filter, and rank outbound citation URLs from extracted content and HTML links."""
+def extract_candidate_citations(content: str, *, raw_links: list[dict[str, str]] | None = None, source_url: str = "", max_refs: int = 5) -> list[dict[str, Any]]:
     seen: dict[str, dict[str, Any]] = {}
 
     def consider(raw_url: str, anchor: str = "") -> None:
@@ -120,98 +62,53 @@ def extract_candidate_citations(
         if not url or _is_noise_url(url, source_url=source_url):
             return
         score = _score_candidate(url, anchor, source_url)
-        prev = seen.get(url)
-        if prev is None or score > prev["score"]:
-            seen[url] = {
-                "url": url,
-                "anchor": (anchor or "").strip()[:120],
-                "domain": urlparse(url).netloc.lower(),
-                "score": score,
-            }
+        if (prev := seen.get(url)) is None or score > prev["score"]:
+            seen[url] = {"url": url, "anchor": (anchor or "").strip()[:120], "domain": urlparse(url).netloc.lower(), "score": score}
 
     for item in raw_links or ():
         if isinstance(item, dict):
             consider(item.get("url", ""), item.get("text", ""))
         elif isinstance(item, str):
             consider(item, "")
-
-    text = content or ""
-    for match in MARKDOWN_LINK_RE.finditer(text):
-        consider(match.group(2), match.group(1))
-    for match in RAW_URL_RE.finditer(text):
-        consider(match.group(0), "")
-
-    ranked = sorted(seen.values(), key=lambda x: (-x["score"], x["url"]))
-    return ranked[: max(0, max_refs)]
+    for m in MARKDOWN_LINK_RE.finditer(content or ""):
+        consider(m.group(2), m.group(1))
+    for m in RAW_URL_RE.finditer(content or ""):
+        consider(m.group(0), "")
+    return sorted(seen.values(), key=lambda x: (-x["score"], x["url"]))[: max(0, max_refs)]
 
 
-def _fetch_single_citation(
-    candidate: dict[str, Any],
-    *,
-    max_chars_per_ref: int = 2500,
-) -> dict[str, Any]:
+def _failed_ref(cand: dict[str, Any], error: str) -> dict[str, Any]:
+    return {"url": cand.get("url", ""), "anchor": cand.get("anchor", ""), "domain": cand.get("domain", ""), "title": cand.get("anchor") or cand.get("url", ""), "summary": "", "excerpt": "", "extractor": "failed", "ok": False, "error": error[:180]}
+
+
+def _fetch_single_citation(candidate: dict[str, Any], *, max_chars_per_ref: int = 2500) -> dict[str, Any]:
     from .web import fetch_url_material
-
     url = candidate["url"]
     try:
-        material = fetch_url_material(url, strategy="simple_page")
-        body = (material.get("content") or "").strip()
-        summary = body[:500].replace("\n", " ").strip()
-        return {
-            "url": url,
-            "anchor": candidate.get("anchor", ""),
-            "domain": candidate.get("domain", ""),
-            "title": (material.get("title") or candidate.get("anchor") or url)[:180],
-            "summary": summary,
-            "excerpt": body[:max_chars_per_ref],
-            "extractor": material.get("extractor", "simple_page"),
-            "ok": bool(body and body != url),
-        }
+        validate_public_url(url, check_dns=False)
+        mat = fetch_url_material(url, strategy="simple_page")
+        body = (mat.get("content") or "").strip()
+        return {"url": url, "anchor": candidate.get("anchor", ""), "domain": candidate.get("domain", ""), "title": (mat.get("title") or candidate.get("anchor") or url)[:180], "summary": body[:500].replace("\n", " ").strip(), "excerpt": body[:max_chars_per_ref], "extractor": mat.get("extractor", "simple_page"), "ok": bool(body and body != url)}
     except Exception as exc:
-        return {
-            "url": url,
-            "anchor": candidate.get("anchor", ""),
-            "domain": candidate.get("domain", ""),
-            "title": candidate.get("anchor") or url,
-            "summary": "",
-            "excerpt": "",
-            "extractor": "failed",
-            "ok": False,
-            "error": str(exc)[:180],
-        }
+        return _failed_ref(candidate, str(exc))
 
 
-def expand_citations(
-    candidates: list[dict[str, Any]],
-    *,
-    max_refs: int = 5,
-    max_chars_per_ref: int = 2500,
-    max_workers: int = 4,
-    fetcher: Any = None,
-) -> list[dict[str, Any]]:
-    """Depth-1 parallel expansion of top candidate reference URLs."""
-    selected = list(candidates)[: max(0, max_refs)]
-    if not selected:
+def expand_citations(candidates: list[dict[str, Any]], *, max_refs: int = 5, max_chars_per_ref: int = 2500, max_workers: int = 4, budget_seconds: float = 20.0, fetcher: Any = None) -> list[dict[str, Any]]:
+    if not (selected := list(candidates)[: max(0, min(max_refs, 10))]):
         return []
-
-    fetch_fn = fetcher or (lambda cand: _fetch_single_citation(cand, max_chars_per_ref=max_chars_per_ref))
+    fetch_fn = fetcher or (lambda c: _fetch_single_citation(c, max_chars_per_ref=max_chars_per_ref))
     results: list[dict[str, Any] | None] = [None] * len(selected)
-    with ThreadPoolExecutor(max_workers=min(max_workers, len(selected))) as pool:
-        future_to_idx = {pool.submit(fetch_fn, cand): idx for idx, cand in enumerate(selected)}
-        for future in as_completed(future_to_idx):
-            idx = future_to_idx[future]
-            try:
-                results[idx] = future.result()
-            except Exception as exc:
-                cand = selected[idx]
-                results[idx] = {
-                    "url": cand.get("url", ""),
-                    "anchor": cand.get("anchor", ""),
-                    "domain": cand.get("domain", ""),
-                    "title": cand.get("anchor") or cand.get("url", ""),
-                    "summary": "",
-                    "excerpt": "",
-                    "ok": False,
-                    "error": str(exc)[:180],
-                }
-    return [r for r in results if r is not None]
+    pool, deadline = ThreadPoolExecutor(max_workers=min(max_workers, len(selected))), time.monotonic() + max(1.0, budget_seconds)
+    try:
+        fmap = {pool.submit(fetch_fn, c): idx for idx, c in enumerate(selected)}
+        try:
+            for fut in as_completed(fmap, timeout=max(0.5, deadline - time.monotonic())):
+                try:
+                    results[fmap[fut]] = fut.result()
+                except Exception as exc:
+                    results[fmap[fut]] = _failed_ref(selected[fmap[fut]], str(exc))
+        except TimeoutError:
+            pass
+        return [results[i] if results[i] is not None else _failed_ref(c, "citation expansion timed out") for i, c in enumerate(selected)]
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)

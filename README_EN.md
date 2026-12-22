@@ -9,7 +9,7 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-blue)](https://www.python.org/)
-[![Version 0.3.0](https://img.shields.io/badge/Version-0.3.0-blue)](plugin.yaml)
+[![Version 0.4.0](https://img.shields.io/badge/Version-0.4.0-blue)](plugin.yaml)
 [![yt-dlp 2026.12](https://img.shields.io/badge/yt--dlp-2026.12-green)](https://github.com/yt-dlp/yt-dlp)
 [![PRs Welcome](https://img.shields.io/badge/PRs-welcome-brightgreen)](https://github.com/mage0535/Knowledge-and-Memory-Management/pulls)
 
@@ -17,12 +17,15 @@
 
 ---
 
-## What's New in v0.3.0
+## What's New in v0.4.0
 
-- **Unified Ingestion Pipeline (`ingest_link`)**: Single entry point for web, social posts, academic papers, videos, and documents — 10 dedicated channel adapters (**X/Twitter incl. X Long Articles, GitHub, Zhihu official JSON APIs, Juejin, arXiv, Reddit cookie-less AnySearch extraction + Arctic Shift/PullPush archive fallback & optional OAuth2/cookie, Hacker News, WeChat, CSDN, Xiaohongshu**) + `trafilatura`/`readability`/`curl_cffi`/Scrapling/`r.jina.ai` with JS-shell & CAPTCHA block detection -> 5-platform video extraction (**YouTube, Bilibili, Douyin, TikTok, Kuaishou** with short-link resolution, CN-direct vs. international proxy routing via `ALL_PROXY`/`HTTPS_PROXY`, `--js-runtimes node`, cookie-less Douyin `iesdouyin.com` Safari iOS H5 watermark-free links, Kuaishou `visionVideoDetail` GraphQL fallback, `curl_cffi` streaming media download, subtitles + `faster-whisper` offline-first ASR + RapidOCR keyframes) -> depth-1 citation expansion -> local KB wikilinks & web enrichment -> closed-set taxonomy classification -> structured Obsidian Markdown output (`<Category>/<Topic>/<Topic>.md`).
-- **Closed-Set Taxonomy & Remote Path Guardrails**: Configured via `KMM_TAXONOMY_FILE` (template in `configs/taxonomy.example.yaml`) and `KMM_ALLOWED_REMOTE_PREFIXES` to prevent directory proliferation or unauthorized cloud writes.
-- **Upgraded Extraction Stack**: `trafilatura` Markdown mode with `include_links=True`, Scrapling anti-bot fallback, full `yt-dlp` VTT timestamps + `youtube-transcript-api` + `faster-whisper` ASR fallback, `RapidOCR` + timestamp-aligned scene keyframes, and `Docling` OCR PDF routing.
-- **Shared Loopback Service & MCP v2**: `src/http_service.py` + `scripts/kmm_mcp_proxy.py` + 13 MCP tools in `src/mcp_server.py` with standard `initialize` handshake and Bearer auth.
+- **Incremental FTS5 Engine & Parallel Pipeline (`notes_rag/index.py` + `pipeline.py`)**:
+  - Added an incremental SQLite WAL + FTS5 local note index stored outside `notes_root` (`.kmm_fts.sqlite3` in the parent directory so rclone/OneDrive never syncs SQLite files), with write-time invalidation and `contextlib.closing` FD cleanup.
+  - Verified 200-note benchmark: FTS5 warm search averages `1.219 ms` (vs. `2.381 ms` naive scan), and bounded URL extraction TTL cache (`KMM_EXTRACT_CACHE_TTL`) reduces repeat ingestion from `54.84 ms` to `1.39 ms` (`39.3x` speedup).
+  - Pooled `requests.Session` HTTP reuse, `mtime`-cached taxonomy/cookie loaders, cached `rclone` checks, concurrent `ThreadPoolExecutor` synthesis (citations + LLM/rule analysis + local/web enrichment), and 30s sidecar circuit-breakers for Hindsight/gbrain.
+- **Security & Concurrency Hardening**: Unified SSRF protection (`validate_public_url` + 7-hop manual redirect validation), HTTP local-path allowlisting (`KMM_ALLOWED_LOCAL_ROOTS`), fail-closed Bearer auth in `src/http_service.py`, `domains` traversal checks, atomic `os.replace` writes with Obsidian topic collision disambiguation, Windows reserved filename guards + Unicode NFC, locked `_WHISPER_CACHE` / `_OAUTH_CACHE`, HTTP streaming byte caps, DuckDuckGo redirect unwrapping, and logged `llm_fallback_reason`.
+- **~49% LOC Consolidation & Unified CLI (`scripts/kmm_cli.py`)**: Reduced `src/` + `scripts/` from `13,008` LOC (67 `.py` files) to `6,678` LOC (52 `.py` files, `-48.7%`) while keeping 100% of channels, 5-platform video support, and 13 MCP tools intact; consolidated 10 standalone operational scripts into `scripts/kmm_cli.py` (`141 passed` + `kmm_e2e_smoke.py` `ok: true`).
+- **Unified Multimodal Ingestion (`ingest_link`)**: Single entry point for web, 10 social/article adapters (**X/Twitter incl. X Long Articles, GitHub, Zhihu JSON APIs, Juejin, arXiv, cookie-less Reddit via AnySearch + Arctic Shift/PullPush, Hacker News, WeChat, CSDN, Xiaohongshu**), 5 video platforms (**YouTube, Bilibili, Douyin cookie-less `iesdouyin.com` H5, TikTok, Kuaishou** with proxy split, `faster-whisper` ASR & RapidOCR), depth-1 citations, local `[[wikilinks]]`, and closed-set `<notes_root>/<Category>/<Topic>/<Topic>.md` archiving.
 
 </div>
 
@@ -125,10 +128,10 @@ web_search / web_extract / NLI fact checking / comment summarization / news enri
 
 | Tool | Rating | Description |
 |------|--------|-------------|
-| **knowledge_discovery** | ⭐⭐⭐⭐⭐ | Weekly auto-scan OneDrive→local→gbrain ingestion |
-| **lightweight_recall** | ⭐⭐⭐⭐⭐ | 3-tier cross-layer recall (FTS5 + Hindsight + gbrain) |
+| **kmm_cli (unified CLI)** | ⭐⭐⭐⭐⭐ | Consolidated subcommands (`recall`, `parse`, `analyze`, `fetch`, `book-index`, `gbrain-orphans`, `gbrain-compact`, `distill`, `shadow-compare`, `gray-validate`) |
+| **knowledge_discovery** | ⭐⭐⭐⭐⭐ | Auto-scan recent local notes → gbrain ingestion |
 | **onedrive_bidirectional_sync** | ⭐⭐⭐⭐⭐ | OneDrive bidirectional incremental sync (every 4h) |
-| **nightly_maintenance** | ⭐⭐⭐⭐⭐ | Night maintenance orchestrator (discovery + orphan links + compact) |
+| **nightly_maintenance** | ⭐⭐⭐⭐⭐ | Night maintenance orchestrator (`knowledge_discovery`, `onedrive_bidirectional_sync`, and `kmm_cli recall`) |
 
 ---
 
@@ -186,11 +189,16 @@ python3 book_cache_manager.py cache book.pdf
 # → automatically triggers refinement pipeline
 ```
 
-### Knowledge Retrieval
+### Knowledge Retrieval & Unified CLI
 
 ```bash
-# 3-tier recall (FTS5 + Hindsight + gbrain)
-python3 lightweight_recall.py --query "Agent memory system design" --limit 10
+# 3-tier recall (external WAL+FTS5 + state.db + Hindsight + gbrain)
+python3 scripts/kmm_cli.py recall --query "Agent memory system design" --limit 10
+
+# Parse documents / analyze material / query book index
+python3 scripts/kmm_cli.py parse report.pdf --json
+python3 scripts/kmm_cli.py analyze ./source.md --markdown
+python3 scripts/kmm_cli.py book-index search "guide"
 
 # gbrain semantic search
 gbrain search "knowledge graph" --limit 5
@@ -204,7 +212,7 @@ Runs automatically every Sunday. Manual trigger:
 python3 knowledge_discovery.py
 ```
 
-### HTTP + MCP Shared Service (v0.3.0)
+### HTTP + MCP Shared Service (v0.4.0)
 
 ```bash
 # Start unified backend service with Bearer Token authentication
@@ -224,6 +232,9 @@ KMM_SERVICE_URL=http://127.0.0.1:18860 KMM_SERVICE_TOKEN_FILE=/path/to/bearer.ke
 |----------|-------------|
 | `KMM_TAXONOMY_FILE` / `KMM_CATEGORIES` | Closed-set category allowlist configuration |
 | `KMM_ALLOWED_REMOTE_PREFIXES` / `KMM_SYNC_REMOTE` | Cloud sync remote prefix allowlist and default destination |
+| `KMM_ALLOWED_LOCAL_ROOTS` | Local root directory allowlist enforced under HTTP service mode |
+| `KMM_EXTRACT_CACHE_TTL` | Bounded in-memory TTL cache duration (seconds) for extracted pipeline URLs |
+| `KMM_SERVICE_TOKEN` / `KMM_SERVICE_TOKEN_FILE` | Fail-closed Bearer authentication token for `http_service.py` |
 | `KMM_VIDEO_PROXY` / `KMM_CN_VIDEO_PROXY` | Proxy routing split for international (YouTube/TikTok) vs. CN domestic (Bilibili/Douyin/Kuaishou, default direct) video platforms |
 | `KMM_REDDIT_PROXY` | Dedicated Reddit proxy (selected paths reuse `KMM_VIDEO_PROXY` when unset) |
 | `ANYSEARCH_API_KEY` | Enables AnySearch vertical search and cookie-less live Web/Reddit extraction |
@@ -304,6 +315,12 @@ User search → search_notes("BYD 2026Q1 earnings")
 ---
 
 ## Changelog
+
+### v0.4.0 (2026-12-22 — Performance Overhaul, Security Hardening & ~49% LOC Consolidation)
+
+- **Incremental FTS5 Engine & Pipeline Speedups**: Added `src/notes_rag/index.py` (SQLite WAL + FTS5 index placed at `<notes_root>/../.kmm_fts.sqlite3` so rclone/OneDrive never syncs SQLite files), write-time invalidation, and `contextlib.closing` connection cleanup. Verified 200-note synthetic benchmark: warm FTS5 search averages `1.219 ms` (vs. `2.381 ms` naive scan), and bounded URL extraction TTL cache (`KMM_EXTRACT_CACHE_TTL`) speeds repeat `ingest_link` calls from `54.84 ms` down to `1.39 ms` (`39.3x`). Added `ThreadPoolExecutor` parallel synthesis, pooled `requests.Session`, `mtime`-cached taxonomy/cookie loaders, cached `rclone` check, and 30s sidecar circuit-breakers.
+- **Security & Edge-Case Hardening**: Enforced `validate_public_url` SSRF validation across channel/citation/redirect hops (7-hop cap, proxy-aware), HTTP local-path allowlisting (`KMM_ALLOWED_LOCAL_ROOTS`), fail-closed Bearer auth in `http_service.py`, `domains` traversal rejection, atomic `os.replace` writes + Obsidian topic collision disambiguation, Windows reserved filename suffixes + Unicode NFC, locked `_WHISPER_CACHE` / `_OAUTH_CACHE`, HTTP streaming byte limits, DuckDuckGo redirect unwrapping, and logged `llm_fallback_reason`.
+- **Code Consolidation (-48.7% LOC)**: Pruned 13 dead/redundant modules and scripts (`13,008` LOC / 67 `.py` files -> `6,678` LOC / 52 `.py` files) while unifying 10 standalone operational scripts into `scripts/kmm_cli.py`; verified in isolated staging (`141 passed`, `kmm_e2e_smoke.py` `ok: true`, `sensitive_scan.py` clean).
 
 ### v0.3.x (2026-12-22 — Multi-Channel, 5-Platform Video & Cookie-Less Reddit)
 

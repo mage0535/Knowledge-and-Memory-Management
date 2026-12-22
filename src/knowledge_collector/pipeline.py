@@ -1,267 +1,160 @@
-"""Unified end-to-end knowledge ingestion pipeline (KMM v0.3.0)."""
+"""Unified parallel knowledge ingestion pipeline with bounded cache and single dry-run/live path (KMM v0.4.0)."""
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
+import logging
 import os
 from pathlib import Path
+import threading
+import time
 from typing import Any
 from urllib.parse import urlparse
 
-from runtime_support import resolve_notes_root
+from runtime_support import resolve_notes_root, validate_local_path_for_context
+from .analysis import _keywords, analyze_material
 from .citation_expander import expand_citations, extract_candidate_citations
 from .document import DocumentCollector, DocumentConverter
 from .knowledge_enricher import enrich_knowledge
+from .llm_analyzer import LlmKnowledgeAnalyzer
 from .note_generator import NoteGenerator, render_obsidian_note
-from .taxonomy import (
-    load_taxonomy,
-    resolve_category_with_suggestion,
-    resolve_obsidian_note_path,
-    sanitize_topic_name,
-    validate_remote_target,
-)
+from .taxonomy import load_taxonomy, resolve_category_with_suggestion, resolve_obsidian_note_path, sanitize_topic_name, validate_remote_target
 from .video import detect_platform, fetch_video_material
 from .web import fetch_url_material
 
-
 VIDEO_EXTENSIONS = {".mp4", ".mov", ".mkv", ".webm", ".avi", ".mp3", ".m4a", ".wav"}
+logger = logging.getLogger(__name__)
+_CACHE_LOCK = threading.Lock()
+_EXTRACT_CACHE: dict[tuple[str, str, bool], tuple[float, dict[str, Any]]] = {}
+
+
+def clear_extract_cache() -> None:
+    with _CACHE_LOCK:
+        _EXTRACT_CACHE.clear()
+
+
+def _extract_cache_ttl(*, use_cache: bool | None) -> float:
+    if use_cache is False or (use_cache is None and os.environ.get("PYTEST_CURRENT_TEST")):
+        return 0.0
+    try:
+        return max(0.0, float(os.environ.get("KMM_EXTRACT_CACHE_TTL", "300").strip()))
+    except ValueError:
+        return 300.0
 
 
 def detect_source_kind(url_or_path: str) -> str:
-    raw = (url_or_path or "").strip()
-    if not raw:
+    if not (raw := (url_or_path or "").strip()):
         raise ValueError("url_or_path is required")
     if raw.startswith(("http://", "https://")):
-        if detect_platform(raw) != "generic":
-            return "video"
-        parsed = urlparse(raw)
-        suffix = Path(parsed.path).suffix.lower()
-        if suffix in VIDEO_EXTENSIONS:
-            return "video"
-        return "web"
-    p = Path(raw).expanduser()
-    if p.suffix.lower() in VIDEO_EXTENSIONS:
-        return "video"
-    if p.exists() or DocumentConverter.is_supported(str(p)):
-        return "document"
-    return "text"
+        return "video" if (detect_platform(raw) != "generic" or Path(urlparse(raw).path).suffix.lower() in VIDEO_EXTENSIONS) else "web"
+    p = validate_local_path_for_context(raw)
+    return "video" if p.suffix.lower() in VIDEO_EXTENSIONS else ("document" if (p.exists() or DocumentConverter.is_supported(str(p))) else "text")
 
 
-def _extract_material(
-    url_or_path: str,
-    *,
-    source_kind: str,
-    strategy: str = "auto",
-    include_keyframes: bool = False,
-) -> dict[str, Any]:
+def _extract_material(url_or_path: str, *, source_kind: str, strategy: str = "auto", include_keyframes: bool = False, use_cache: bool | None = None) -> tuple[dict[str, Any], bool]:
+    ttl, cache_key = _extract_cache_ttl(use_cache=use_cache), (url_or_path, f"{source_kind}:{strategy}", bool(include_keyframes))
+    if ttl > 0 and source_kind in {"web", "video"}:
+        with _CACHE_LOCK:
+            if (hit := _EXTRACT_CACHE.get(cache_key)) is not None and (time.monotonic() - hit[0]) < ttl:
+                return dict(hit[1]), True
+
     if source_kind == "video":
-        return fetch_video_material(
-            url_or_path,
-            extract_subtitles_flag=(strategy != "metadata_only"),
-            use_asr=(strategy != "metadata_only"),
-            include_keyframes=include_keyframes,
-        )
-    if source_kind == "document":
+        extracted = fetch_video_material(url_or_path, extract_subtitles_flag=(strategy != "metadata_only"), use_asr=(strategy != "metadata_only"), include_keyframes=include_keyframes)
+    elif source_kind == "document":
         doc = DocumentCollector().collect(url_or_path)
-        return {
-            "title": doc.title,
-            "content": doc.text_content,
-            "source_type": "document",
-            "source_ref": doc.source_path,
-            "extractor": doc.metadata.get("engine", "document"),
-            "metadata": {"source_format": doc.source_format, **doc.metadata},
-        }
-    if source_kind == "web":
-        extracted = fetch_url_material(url_or_path, strategy=strategy)
-        return {
-            "title": extracted["title"],
-            "content": extracted["content"],
-            "content_blocks": extracted.get("content_blocks", []),
-            "source_type": "web",
-            "source_ref": url_or_path,
-            "extractor": extracted.get("extractor", "web"),
-            "metadata": extracted.get("metadata", {}),
-        }
-    return {
-        "title": "Quick Knowledge Note",
-        "content": url_or_path,
-        "source_type": "note",
-        "source_ref": "",
-        "extractor": "raw_text",
-        "metadata": {},
-    }
+        extracted = {"title": doc.title, "content": doc.text_content, "source_type": "document", "source_ref": doc.source_path, "extractor": doc.metadata.get("engine", "document"), "metadata": {"source_format": doc.source_format, **doc.metadata}}
+    elif source_kind == "web":
+        raw = fetch_url_material(url_or_path, strategy=strategy)
+        extracted = {"title": raw["title"], "content": raw["content"], "content_blocks": raw.get("content_blocks", []), "source_type": "web", "source_ref": url_or_path, "extractor": raw.get("extractor", "web"), "metadata": raw.get("metadata", {})}
+    else:
+        extracted = {"title": "Quick Knowledge Note", "content": url_or_path, "source_type": "note", "source_ref": "", "extractor": "raw_text", "metadata": {}}
+
+    if ttl > 0 and source_kind in {"web", "video"}:
+        with _CACHE_LOCK:
+            if len(_EXTRACT_CACHE) >= 128:
+                _EXTRACT_CACHE.pop(min(_EXTRACT_CACHE, key=lambda k: _EXTRACT_CACHE[k][0]), None)
+            _EXTRACT_CACHE[cache_key] = (time.monotonic(), dict(extracted))
+    return extracted, False
 
 
 def ingest_link(
-    url_or_path: str,
-    *,
-    category: str | None = None,
-    topic: str | None = None,
-    tags: list[str] | None = None,
-    expand_citations_flag: bool = True,
-    max_citations: int = 5,
-    enrich_local_flag: bool = True,
-    enrich_web_flag: bool = False,
-    use_llm: bool = True,
-    include_keyframes: bool = False,
-    strategy: str = "auto",
-    sync_remote: str | None = None,
-    dry_run: bool = False,
+    url_or_path: str, *, category: str | None = None, topic: str | None = None, tags: list[str] | None = None,
+    expand_citations_flag: bool = True, max_citations: int = 5, enrich_local_flag: bool = True, enrich_web_flag: bool = False,
+    use_llm: bool = True, include_keyframes: bool = False, strategy: str = "auto", sync_remote: str | None = None,
+    dry_run: bool = False, use_cache: bool | None = None,
 ) -> dict[str, Any]:
-    """Full KMM v2 pipeline: extract -> expand citations -> enrich -> classify -> write Obsidian note -> optional sync."""
+    """Unified parallel pipeline: extract -> concurrent (citations + LLM/analysis + enrichment) -> note -> sync."""
     source_kind = detect_source_kind(url_or_path)
-    extracted = _extract_material(
-        url_or_path,
-        source_kind=source_kind,
-        strategy=strategy,
-        include_keyframes=include_keyframes,
-    )
-
+    extracted, cache_hit = _extract_material(url_or_path, source_kind=source_kind, strategy=strategy, include_keyframes=include_keyframes, use_cache=use_cache)
     if source_kind == "video":
         vmeta = extracted.get("metadata") or {}
         if not vmeta.get("_metadata_ok") and not (extracted.get("transcript") or "").strip():
-            plat = vmeta.get("platform") or "video"
-            reason = vmeta.get("extraction_error") or "failed to extract video metadata or transcript"
-            raise RuntimeError(f"Video extraction failed ({plat}): {reason}")
+            raise RuntimeError(f"Video extraction failed ({vmeta.get('platform') or 'video'}): {vmeta.get('extraction_error') or 'failed'}")
 
-    title = extracted["title"]
-    content = extracted["content"]
+    title, content = extracted["title"], extracted["content"]
     raw_links = (extracted.get("metadata") or {}).get("outbound_links") or []
+    clamped_refs, taxonomy_cfg = max(0, min(int(max_citations), 10)), load_taxonomy()
 
-    references: list[dict[str, Any]] = []
-    if expand_citations_flag:
-        candidates = extract_candidate_citations(
-            content,
-            raw_links=raw_links,
-            source_url=url_or_path if url_or_path.startswith(("http://", "https://")) else "",
-            max_refs=max_citations,
-        )
-        references = expand_citations(candidates, max_refs=max_citations)
+    def _run_citations() -> list[dict[str, Any]]:
+        if not expand_citations_flag or clamped_refs <= 0:
+            return []
+        cands = extract_candidate_citations(content, raw_links=raw_links, source_url=url_or_path if url_or_path.startswith(("http://", "https://")) else "", max_refs=clamped_refs)
+        return expand_citations(cands, max_refs=clamped_refs)
 
-    taxonomy_cfg = load_taxonomy()
-    if dry_run:
-        from .analysis import analyze_material
-        from .llm_analyzer import LlmKnowledgeAnalyzer
+    def _run_analysis() -> dict[str, Any]:
+        if use_llm and (analyzer := LlmKnowledgeAnalyzer()).available:
+            return analyzer.analyze(extracted, source_type=extracted["source_type"], allowed_categories=taxonomy_cfg.allowed_names).to_dict()
+        return analyze_material(extracted, source_type=extracted["source_type"])
 
-        analyzer = LlmKnowledgeAnalyzer() if use_llm else None
-        if analyzer and analyzer.available:
-            knowledge = analyzer.analyze(extracted, source_type=extracted["source_type"], allowed_categories=taxonomy_cfg.allowed_names).to_dict()
-        else:
-            knowledge = analyze_material(extracted, source_type=extracted["source_type"])
-        chosen_cat, cat_conf, cat_method = resolve_category_with_suggestion(
-            title,
-            content,
-            requested_category=category,
-            suggested_category=knowledge.get("metadata", {}).get("suggested_category"),
-            config=taxonomy_cfg,
-        )
-        clean_topic = sanitize_topic_name(topic or title)
-        notes_root = resolve_notes_root()
-        _, note_path = resolve_obsidian_note_path(notes_root, chosen_cat, clean_topic, config=taxonomy_cfg)
-        enrichment = enrich_knowledge(
-            title,
-            keywords=knowledge.get("keywords"),
-            search_local=enrich_local_flag,
-            search_web=enrich_web_flag,
-        ) if (enrich_local_flag or enrich_web_flag) else {"local_related": [], "web_related": [], "wikilinks": []}
-        preview_md = render_obsidian_note(
-            title=title,
-            topic=clean_topic,
-            category=chosen_cat,
-            category_confidence=cat_conf,
-            category_method=cat_method,
-            source_type=extracted["source_type"],
-            source_ref=extracted["source_ref"],
-            tags=list(tags or knowledge.get("keywords", [])[:6]),
-            knowledge=knowledge,
-            references=references,
-            enrichment=enrichment,
-            metadata=extracted.get("metadata") or {},
-        )
-        remote_target = sync_remote if sync_remote is not None else os.environ.get("KMM_SYNC_REMOTE", "").strip()
-        remote_note_path = ""
-        if remote_target:
-            validated = validate_remote_target(remote_target)
-            remote_note_path = f"{validated.rstrip('/')}/{chosen_cat}/{clean_topic}/{clean_topic}.md"
-        return {
-            "ok": True,
-            "dry_run": True,
-            "source_kind": source_kind,
-            "extractor": extracted.get("extractor", ""),
-            "title": title,
-            "category": chosen_cat,
-            "category_confidence": cat_conf,
-            "category_method": cat_method,
-            "topic": clean_topic,
-            "note_path": str(note_path),
-            "remote_note_path": remote_note_path,
-            "references_count": len(references),
-            "references": references,
-            "enrichment": enrichment,
-            "markdown_preview": preview_md[:3000],
-            "content_chars": len(content),
-        }
+    def _run_enrichment() -> dict[str, Any]:
+        if not (enrich_local_flag or enrich_web_flag):
+            return {"local_related": [], "web_related": [], "wikilinks": []}
+        return enrich_knowledge(title, keywords=_keywords(f"{title}\n{content[:4000]}", limit=6), search_local=enrich_local_flag, search_web=enrich_web_flag)
 
-    # Live mode: enrich first so backlinks go directly into written Markdown
-    from .analysis import analyze_material
-    quick_kw = analyze_material(extracted, source_type=extracted["source_type"]).get("keywords", [])
-    enrichment = (
-        enrich_knowledge(
-            title,
-            keywords=quick_kw,
-            search_local=enrich_local_flag,
-            search_web=enrich_web_flag,
-        )
-        if (enrich_local_flag or enrich_web_flag)
-        else {"local_related": [], "web_related": [], "wikilinks": []}
-    )
-
-    material_payload = {
-        **extracted,
-        "topic": topic or title,
-        "tags": list(tags or ()),
-    }
-    note = NoteGenerator().generate(
-        material_payload,
-        source_type=extracted["source_type"],
-        use_llm=use_llm,
-        layout="obsidian",
-        category=category,
-        references=references,
-        enrichment=enrichment,
-    )
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        f_refs, f_ko, f_enr = pool.submit(_run_citations), pool.submit(_run_analysis), pool.submit(_run_enrichment)
+        references, knowledge, enrichment = f_refs.result(), f_ko.result(), f_enr.result()
 
     remote_target = sync_remote if sync_remote is not None else os.environ.get("KMM_SYNC_REMOTE", "").strip()
+    if dry_run:
+        chosen_cat, cat_conf, cat_method = resolve_category_with_suggestion(title, content, requested_category=category, suggested_category=knowledge.get("metadata", {}).get("suggested_category"), config=taxonomy_cfg)
+        clean_topic = sanitize_topic_name(topic or title)
+        _, note_path = resolve_obsidian_note_path(resolve_notes_root(), chosen_cat, clean_topic, config=taxonomy_cfg)
+        preview_md = render_obsidian_note(title=title, topic=clean_topic, category=chosen_cat, category_confidence=cat_conf, category_method=cat_method, source_type=extracted["source_type"], source_ref=extracted["source_ref"], tags=list(tags or knowledge.get("keywords", [])[:6]), knowledge=knowledge, references=references, enrichment=enrichment, metadata=extracted.get("metadata") or {})
+        return {
+            "ok": True, "dry_run": True, "cache_hit": cache_hit, "source_kind": source_kind, "extractor": extracted.get("extractor", ""),
+            "title": title, "category": chosen_cat, "category_confidence": cat_conf, "category_method": cat_method,
+            "topic": clean_topic, "note_path": str(note_path), "remote_note_path": f"{validate_remote_target(remote_target).rstrip('/')}/{chosen_cat}/{clean_topic}/{clean_topic}.md" if remote_target else "",
+            "references_count": len(references), "references": references, "enrichment": enrichment, "markdown_preview": preview_md[:3000], "content_chars": len(content),
+        }
+
+    note = NoteGenerator().generate({**extracted, "topic": topic or title, "tags": list(tags or ())}, source_type=extracted["source_type"], use_llm=use_llm, layout="obsidian", category=category, references=references, enrichment=enrichment, precomputed_knowledge=knowledge)
+    from notes_rag.index import invalidate_notes_index
+    invalidate_notes_index(resolve_notes_root())
+
     sync_status: dict[str, Any] = {"status": "skipped"}
     if remote_target:
         from cloud_sync import sync_to_cloud
-
-        validated_base = validate_remote_target(remote_target)
-        rel_dir = f"{note['category']}/{note['topic']}"
-        target_remote = f"{validated_base.rstrip('/')}/{rel_dir}"
+        target_remote = f"{validate_remote_target(remote_target).rstrip('/')}/{note['category']}/{note['topic']}"
         note_dir = str(Path(note["note_path"]).parent)
-        proc = sync_to_cloud(note_dir, target_remote)
-        sync_status = {
-            "status": "ok" if proc.returncode == 0 else "error",
-            "returncode": proc.returncode,
-            "remote": f"{target_remote}/{note['topic']}.md",
-            "stderr": getattr(proc, "stderr", "")[:300],
-        }
+        if os.environ.get("KMM_ASYNC_SYNC", "").strip() == "1" and sync_remote is None:
+            def _bg_sync() -> None:
+                try:
+                    proc = sync_to_cloud(note_dir, target_remote)
+                    if getattr(proc, "returncode", 0) != 0:
+                        logger.warning("Background cloud sync failed (rc=%s): %s", proc.returncode, getattr(proc, "stderr", "")[:200])
+                except Exception as exc:
+                    logger.warning("Background cloud sync crashed: %s", exc)
+
+            threading.Thread(target=_bg_sync, daemon=True).start()
+            sync_status = {"status": "queued", "remote": f"{target_remote}/{note['topic']}.md"}
+        else:
+            proc = sync_to_cloud(note_dir, target_remote)
+            sync_status = {"status": "ok" if proc.returncode == 0 else "error", "returncode": proc.returncode, "remote": f"{target_remote}/{note['topic']}.md", "stderr": getattr(proc, "stderr", "")[:300]}
 
     return {
-        "ok": True,
-        "dry_run": False,
-        "source_kind": source_kind,
-        "extractor": extracted.get("extractor", ""),
-        "title": note["title"],
-        "category": note["category"],
-        "category_confidence": note["category_confidence"],
-        "category_method": note["category_method"],
-        "topic": note["topic"],
-        "note_path": note["note_path"],
-        "knowledge_path": note["knowledge_path"],
-        "references_count": len(references),
-        "references": references,
-        "enrichment": enrichment,
-        "sync": sync_status,
-        "content_chars": len(content),
+        "ok": True, "dry_run": False, "cache_hit": cache_hit, "source_kind": source_kind, "extractor": extracted.get("extractor", ""),
+        "title": note["title"], "category": note["category"], "category_confidence": note["category_confidence"], "category_method": note["category_method"],
+        "topic": note["topic"], "note_path": note["note_path"], "knowledge_path": note["knowledge_path"],
+        "references_count": len(references), "references": references, "enrichment": enrichment, "sync": sync_status, "content_chars": len(content),
     }

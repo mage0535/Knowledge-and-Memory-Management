@@ -1,8 +1,4 @@
-"""Video scene detection, timestamp-aligned timeline chunks, and cached OCR pipeline.
-
-Optional dependencies: PySceneDetect (CLI), RapidOCR (rapidocr / rapidocr-onnxruntime),
-PaddleOCR, tesseract (CLI), ffmpeg (CLI).
-"""
+"""Video scene detection, aligned timeline chunks, and cached OCR pipeline."""
 
 from __future__ import annotations
 
@@ -13,290 +9,118 @@ import subprocess
 import tempfile
 from typing import Any
 
+from .video import _ts_to_seconds as _time_to_seconds
 
 _OCR_ENGINE: Any = None
 _OCR_BACKEND: str = ""
+
+
+def _seconds_to_time(seconds: float) -> str:
+    return f"{int(seconds // 3600):02d}:{int((seconds % 3600) // 60):02d}:{seconds % 60:06.3f}"
 
 
 def detect_scenes(video_path: str, threshold: float = 27.0, min_scene_length: int = 15) -> list[dict[str, Any]]:
     if not video_path or not os.path.exists(video_path):
         return []
     try:
-        result = subprocess.run(
-            [
-                "scenedetect",
-                "-i",
-                video_path,
-                "detect-content",
-                "-t",
-                str(threshold),
-                "-m",
-                str(min_scene_length),
-                "list-scenes",
-                "-q",
-            ],
-            capture_output=True,
-            text=True,
-            timeout=300,
-        )
-        if result.returncode != 0:
+        res = subprocess.run(["scenedetect", "-i", video_path, "detect-content", "-t", str(threshold), "-m", str(min_scene_length), "list-scenes", "-q"], capture_output=True, text=True, timeout=300)
+        if res.returncode != 0:
             return []
     except (FileNotFoundError, subprocess.TimeoutExpired):
         return []
-
-    scenes: list[dict[str, Any]] = []
-    pattern = re.compile(r"(\d+:\d{2}:\d{2}\.\d+)\s*\[.*?\]\s*->\s*(\d+:\d{2}:\d{2}\.\d+)")
-    for line in result.stdout.splitlines():
-        match = pattern.search(line)
-        if match:
-            scenes.append(
-                {
-                    "start": _time_to_seconds(match.group(1)),
-                    "end": _time_to_seconds(match.group(2)),
-                    "start_str": match.group(1),
-                    "end_str": match.group(2),
-                }
-            )
-    return scenes
+    pat = re.compile(r"(\d+:\d{2}:\d{2}\.\d+)\s*\[.*?\]\s*->\s*(\d+:\d{2}:\d{2}\.\d+)")
+    return [{"start": _time_to_seconds(m.group(1)), "end": _time_to_seconds(m.group(2)), "start_str": m.group(1), "end_str": m.group(2)} for ln in res.stdout.splitlines() if (m := pat.search(ln))]
 
 
-def select_keyframes(
-    video_path: str,
-    scenes: list[dict[str, Any]],
-    max_frames: int = 20,
-    output_dir: str | Path | None = None,
-) -> list[str]:
-    """Extract midpoint keyframes for each scene into output_dir (preserving files for OCR)."""
+def select_keyframes(video_path: str, scenes: list[dict[str, Any]], max_frames: int = 20, output_dir: str | Path | None = None) -> list[str]:
     if not scenes or not video_path or not os.path.exists(video_path):
         return []
-
-    target_dir = Path(output_dir) if output_dir else Path(tempfile.mkdtemp(prefix="kmm-frames-"))
-    target_dir.mkdir(parents=True, exist_ok=True)
-    keyframes: list[str] = []
-    for i, scene in enumerate(scenes[:max_frames]):
-        mid = (float(scene["start"]) + float(scene["end"])) / 2.0
-        mid_str = _seconds_to_time(mid)
-        frame_path = str(target_dir / f"frame_{i:04d}.jpg")
+    tdir = Path(output_dir) if output_dir else Path(tempfile.mkdtemp(prefix="kmm-frames-"))
+    tdir.mkdir(parents=True, exist_ok=True)
+    frames = []
+    for i, s in enumerate(scenes[:max_frames]):
+        fp = str(tdir / f"frame_{i:04d}.jpg")
         try:
-            result = subprocess.run(
-                ["ffmpeg", "-ss", mid_str, "-i", video_path, "-vframes", "1", "-q:v", "3", frame_path, "-y"],
-                capture_output=True,
-                text=True,
-                timeout=30,
-            )
-            if result.returncode == 0 and os.path.exists(frame_path):
-                keyframes.append(frame_path)
+            if subprocess.run(["ffmpeg", "-ss", _seconds_to_time((float(s["start"]) + float(s["end"])) / 2.0), "-i", video_path, "-vframes", "1", "-q:v", "3", fp, "-y"], capture_output=True, text=True, timeout=30).returncode == 0 and os.path.exists(fp):
+                frames.append(fp)
         except (FileNotFoundError, subprocess.TimeoutExpired):
             continue
-    return keyframes
+    return frames
 
 
-def _align_transcript_for_scene(
-    scene_start: float,
-    scene_end: float,
-    transcript: str,
-    segments: list[dict[str, Any]] | None,
-    total_duration: float,
-) -> str:
-    if segments:
-        matched = [
-            seg.get("text", "").strip()
-            for seg in segments
-            if isinstance(seg, dict)
-            and seg.get("text")
-            and float(seg.get("end", 0.0)) >= scene_start
-            and float(seg.get("start", 0.0)) <= scene_end
-        ]
-        if matched:
-            return " ".join(matched)[:800]
+def _align_transcript_for_scene(s_start: float, s_end: float, transcript: str, segments: list[dict[str, Any]] | None, total_dur: float) -> str:
+    if segments and (matched := [s.get("text", "").strip() for s in segments if isinstance(s, dict) and s.get("text") and float(s.get("end", 0)) >= s_start and float(s.get("start", 0)) <= s_end]):
+        return " ".join(matched)[:800]
     if not transcript:
         return ""
-    dur = max(total_duration, scene_end, 1.0)
-    s_idx = int((scene_start / dur) * len(transcript))
-    e_idx = max(s_idx + 1, int((scene_end / dur) * len(transcript)))
-    return transcript[s_idx:e_idx][:800]
+    dur = max(total_dur, s_end, 1.0)
+    idx = int((s_start / dur) * len(transcript))
+    return transcript[idx : max(idx + 1, int((s_end / dur) * len(transcript)))][:800]
 
 
-def extract_timeline_chunks(
-    transcript: str,
-    scenes: list[dict[str, Any]],
-    keyframes: list[str],
-    *,
-    segments: list[dict[str, Any]] | None = None,
-    max_frames: int = 12,
-) -> list[dict[str, Any]]:
+def extract_timeline_chunks(transcript: str, scenes: list[dict[str, Any]], keyframes: list[str], *, segments: list[dict[str, Any]] | None = None, max_frames: int = 12) -> list[dict[str, Any]]:
     if not scenes:
-        return [
-            {
-                "start": 0,
-                "end": 0,
-                "summary": "No scenes detected.",
-                "keyframe": "",
-                "ocr_text": "",
-                "transcript": (transcript or "")[:2000],
-            }
-        ]
-
-    total_duration = max(float(s.get("end", 0.0)) for s in scenes) if scenes else 1.0
-    chunks: list[dict[str, Any]] = []
-    for i, scene in enumerate(scenes[:max_frames]):
-        ocr_text = ocr_frame(keyframes[i]) if i < len(keyframes) else ""
-        scene_transcript = _align_transcript_for_scene(
-            float(scene["start"]),
-            float(scene["end"]),
-            transcript,
-            segments,
-            total_duration,
-        )
-        chunks.append(
-            {
-                "start": scene["start"],
-                "end": scene["end"],
-                "timestamp": _seconds_to_time(float(scene["start"])),
-                "keyframe": keyframes[i] if i < len(keyframes) else "",
-                "ocr_text": ocr_text,
-                "transcript": scene_transcript,
-            }
-        )
-    return chunks
+        return [{"start": 0, "end": 0, "summary": "No scenes detected.", "keyframe": "", "ocr_text": "", "transcript": (transcript or "")[:2000]}]
+    dur = max(float(s.get("end", 0.0)) for s in scenes)
+    return [
+        {"start": s["start"], "end": s["end"], "timestamp": _seconds_to_time(float(s["start"])), "keyframe": keyframes[i] if i < len(keyframes) else "", "ocr_text": ocr_frame(keyframes[i]) if i < len(keyframes) else "", "transcript": _align_transcript_for_scene(float(s["start"]), float(s["end"]), transcript, segments, dur)}
+        for i, s in enumerate(scenes[:max_frames])
+    ]
 
 
-def extract_scene_timeline(
-    video_path: str,
-    *,
-    transcript: str = "",
-    segments: list[dict[str, Any]] | None = None,
-    max_frames: int = 12,
-) -> list[dict[str, Any]]:
-    """Run scene detection, keyframe extraction, OCR, and cleanup cleanly in one scoped tempdir."""
-    scenes = detect_scenes(video_path)
-    if not scenes:
+def extract_scene_timeline(video_path: str, *, transcript: str = "", segments: list[dict[str, Any]] | None = None, max_frames: int = 12) -> list[dict[str, Any]]:
+    if not (scenes := detect_scenes(video_path)):
         return extract_timeline_chunks(transcript, [], [], segments=segments, max_frames=max_frames)
     with tempfile.TemporaryDirectory(prefix="kmm-frames-") as tmpdir:
-        keyframes = select_keyframes(video_path, scenes, max_frames=max_frames, output_dir=tmpdir)
-        chunks = extract_timeline_chunks(transcript, scenes, keyframes, segments=segments, max_frames=max_frames)
-        for chunk in chunks:
-            chunk["keyframe"] = ""
+        chunks = extract_timeline_chunks(transcript, scenes, select_keyframes(video_path, scenes, max_frames=max_frames, output_dir=tmpdir), segments=segments, max_frames=max_frames)
+        for c in chunks:
+            c["keyframe"] = ""
         return chunks
 
 
-def extract_remote_video_timeline(
-    url: str,
-    *,
-    transcript: str = "",
-    segments: list[dict[str, Any]] | None = None,
-    max_frames: int = 10,
-    proxy: str = "",
-    platform: str = "generic",
-    cookies_file: str | None = None,
-) -> list[dict[str, Any]]:
-    """Download low-res video (<=480p) briefly into TemporaryDirectory, extract scene OCR chunks, then delete video."""
+def extract_remote_video_timeline(url: str, *, transcript: str = "", segments: list[dict[str, Any]] | None = None, max_frames: int = 10, proxy: str = "", platform: str = "generic", cookies_file: str | None = None) -> list[dict[str, Any]]:
     from .video import _base_ytdlp_cmd, _resolve_proxy_for_platform, _subprocess_env_for_platform
-
-    resolved_proxy = _resolve_proxy_for_platform(platform, proxy or None) if proxy else _resolve_proxy_for_platform(platform)
-    sub_env = _subprocess_env_for_platform(platform, resolved_proxy)
+    rp = _resolve_proxy_for_platform(platform, proxy or None)
     with tempfile.TemporaryDirectory(prefix="kmm-vid-") as tmpdir:
-        cmd = _base_ytdlp_cmd(resolved_proxy, platform=platform, cookies_file=cookies_file)
-        cmd.extend(
-            [
-                "-f",
-                "bv*[height<=480]+ba/b[height<=480]/worst[height<=480]/best",
-                "--max-filesize",
-                "120M",
-                "--no-playlist",
-                "-o",
-                f"{tmpdir}/video.%(ext)s",
-                url,
-            ]
-        )
+        cmd = _base_ytdlp_cmd(rp, platform=platform, cookies_file=cookies_file) + ["-f", "bv*[height<=480]+ba/b[height<=480]/worst[height<=480]/best", "--max-filesize", "120M", "--no-playlist", "-o", f"{tmpdir}/video.%(ext)s", url]
         try:
-            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=120, env=sub_env)
-            if proc.returncode != 0:
+            if subprocess.run(cmd, capture_output=True, text=True, timeout=120, env=_subprocess_env_for_platform(platform, rp)).returncode != 0:
                 return []
         except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
             return []
-        vids = [p for p in Path(tmpdir).iterdir() if p.is_file()]
-        if not vids:
-            return []
-        return extract_scene_timeline(str(vids[0]), transcript=transcript, segments=segments, max_frames=max_frames)
+        return extract_scene_timeline(str(v[0]), transcript=transcript, segments=segments, max_frames=max_frames) if (v := [p for p in Path(tmpdir).iterdir() if p.is_file()]) else []
 
 
 def _get_ocr_engine() -> tuple[str, Any]:
     global _OCR_ENGINE, _OCR_BACKEND
     if _OCR_ENGINE is not None:
         return _OCR_BACKEND, _OCR_ENGINE
-
-    try:
-        from rapidocr import RapidOCR
-        _OCR_ENGINE = RapidOCR()
-        _OCR_BACKEND = "rapidocr"
-        return _OCR_BACKEND, _OCR_ENGINE
-    except ImportError:
-        pass
-
-    try:
-        from rapidocr_onnxruntime import RapidOCR as RapidOCROnnx
-        _OCR_ENGINE = RapidOCROnnx()
-        _OCR_BACKEND = "rapidocr_onnxruntime"
-        return _OCR_BACKEND, _OCR_ENGINE
-    except ImportError:
-        pass
-
-    try:
-        from paddleocr import PaddleOCR
-        _OCR_ENGINE = PaddleOCR(lang="ch", use_angle_cls=True, show_log=False)
-        _OCR_BACKEND = "paddleocr"
-        return _OCR_BACKEND, _OCR_ENGINE
-    except ImportError:
-        pass
-
+    for mod, cls, name, kw in (("rapidocr", "RapidOCR", "rapidocr", {}), ("rapidocr_onnxruntime", "RapidOCR", "rapidocr_onnxruntime", {}), ("paddleocr", "PaddleOCR", "paddleocr", {"lang": "ch", "use_angle_cls": True, "show_log": False})):
+        try:
+            _OCR_ENGINE, _OCR_BACKEND = getattr(__import__(mod, fromlist=[cls]), cls)(**kw), name
+            return _OCR_BACKEND, _OCR_ENGINE
+        except ImportError:
+            continue
     return "tesseract", None
 
 
 def ocr_frame(frame_path: str) -> str:
     if not frame_path or not os.path.exists(frame_path):
         return ""
-    backend, engine = _get_ocr_engine()
+    backend, eng = _get_ocr_engine()
     try:
-        if backend in {"rapidocr", "rapidocr_onnxruntime"} and engine is not None:
-            res = engine(frame_path)
-            txts = getattr(res, "txts", None)
-            if txts:
+        if backend in {"rapidocr", "rapidocr_onnxruntime"} and eng is not None:
+            res = eng(frame_path)
+            if (txts := getattr(res, "txts", None)):
                 return " ".join(str(t).strip() for t in txts if str(t).strip())
             if isinstance(res, tuple) and res[0]:
-                return " ".join(str(line[1]).strip() for line in res[0] if len(line) > 1 and line[1])
-        elif backend == "paddleocr" and engine is not None:
-            result = engine.ocr(frame_path)
-            if result and result[0]:
-                return " ".join(line[1][0] for line in result[0] if len(line) > 1)
+                return " ".join(str(ln[1]).strip() for ln in res[0] if len(ln) > 1 and ln[1])
+        elif backend == "paddleocr" and eng is not None and (res := eng.ocr(frame_path)) and res[0]:
+            return " ".join(ln[1][0] for ln in res[0] if len(ln) > 1)
     except Exception:
         pass
-
     try:
-        result = subprocess.run(
-            ["tesseract", frame_path, "stdout", "-l", "chi_sim+eng"],
-            capture_output=True,
-            text=True,
-            timeout=30,
-        )
-        if result.returncode == 0:
-            return result.stdout.strip()
+        r = subprocess.run(["tesseract", frame_path, "stdout", "-l", "chi_sim+eng"], capture_output=True, text=True, timeout=30)
+        return r.stdout.strip() if r.returncode == 0 else ""
     except (FileNotFoundError, subprocess.TimeoutExpired):
-        pass
-    return ""
-
-
-def _time_to_seconds(ts: str) -> float:
-    parts = ts.replace(",", ".").split(":")
-    if len(parts) == 3:
-        return int(parts[0]) * 3600 + int(parts[1]) * 60 + float(parts[2])
-    if len(parts) == 2:
-        return int(parts[0]) * 60 + float(parts[1])
-    return float(parts[0])
-
-
-def _seconds_to_time(seconds: float) -> str:
-    h = int(seconds // 3600)
-    m = int((seconds % 3600) // 60)
-    s = seconds % 60
-    return f"{h:02d}:{m:02d}:{s:06.3f}"
+        return ""

@@ -1,9 +1,4 @@
-"""GitHub repository, file blob, issue/PR, and gist channel adapter.
-
-Uses raw.githubusercontent.com and HTML parsing first so unauthenticated runs
-do not hit api.github.com's strict shared-IP rate limit (403). Uses API only
-when GITHUB_TOKEN / GH_TOKEN is configured.
-"""
+"""GitHub repository, blob, issue/PR, and gist channel adapter."""
 
 from __future__ import annotations
 
@@ -13,9 +8,8 @@ from urllib.parse import urlparse
 
 from bs4 import BeautifulSoup
 
-from . import ChannelAdapter, ChannelContent, register_adapter
+from . import ChannelAdapter, ChannelContent, fail_content, register_adapter
 from ._http import extract_markdown_links, http_get, http_get_json
-
 
 GITHUB_HOSTS = {"github.com", "www.github.com", "gist.github.com", "raw.githubusercontent.com"}
 
@@ -24,200 +18,80 @@ class GitHubAdapter(ChannelAdapter):
     platform = "github"
 
     def can_handle(self, url_or_id: str) -> bool:
-        parsed = urlparse((url_or_id or "").strip())
-        return parsed.netloc.lower() in GITHUB_HOSTS
+        return urlparse((url_or_id or "").strip()).netloc.lower() in GITHUB_HOSTS
 
     def fetch(self, url_or_id: str) -> ChannelContent:
         parsed = urlparse(url_or_id.strip())
-        host = parsed.netloc.lower()
-        parts = [p for p in parsed.path.strip("/").split("/") if p]
-
+        host, parts = parsed.netloc.lower(), [p for p in parsed.path.strip("/").split("/") if p]
         try:
             if host == "raw.githubusercontent.com":
                 return self._fetch_raw(url_or_id)
             if host == "gist.github.com":
-                return self._fetch_html_discussion(url_or_id, title_fallback="GitHub Gist")
+                return self._fetch_html_discussion(url_or_id, "GitHub Gist")
             if len(parts) >= 4 and parts[2] == "blob":
-                owner, repo, _blob, ref = parts[0], parts[1], parts[2], parts[3]
-                file_path = "/".join(parts[4:])
-                raw_url = f"https://raw.githubusercontent.com/{owner}/{repo}/{ref}/{file_path}"
-                return self._fetch_raw(raw_url, source_url=url_or_id)
+                return self._fetch_raw(f"https://raw.githubusercontent.com/{parts[0]}/{parts[1]}/{parts[3]}/{'/'.join(parts[4:])}", source_url=url_or_id)
             if len(parts) >= 4 and parts[2] in {"issues", "pull", "discussions"}:
-                return self._fetch_html_discussion(url_or_id, title_fallback=f"{parts[0]}/{parts[1]} #{parts[3]}")
+                return self._fetch_html_discussion(url_or_id, f"{parts[0]}/{parts[1]} #{parts[3]}")
             if len(parts) >= 2:
                 return self._fetch_repo(parts[0], parts[1], url_or_id, parts)
         except Exception as exc:
-            return ChannelContent(
-                source_platform="github",
-                source_url=url_or_id,
-                title="GitHub Resource",
-                extraction_quality="failed",
-                metadata={"error": str(exc)},
-            )
-
-        return ChannelContent(
-            source_platform="github",
-            source_url=url_or_id,
-            title="GitHub",
-            extraction_quality="failed",
-            metadata={"error": "unsupported GitHub path"},
-        )
+            return fail_content("github", url_or_id, str(exc), title="GitHub Resource")
+        return fail_content("github", url_or_id, "unsupported GitHub path", title="GitHub")
 
     def _fetch_raw(self, raw_url: str, source_url: str | None = None) -> ChannelContent:
-        _code, _final, text = http_get(raw_url, timeout=20)
-        title = raw_url.rsplit("/", 1)[-1] or raw_url
-        first_heading = re.search(r"^#\s+(.+)$", text, flags=re.MULTILINE)
-        if first_heading:
-            title = first_heading.group(1).strip()
-        links = extract_markdown_links(text)
-        return ChannelContent(
-            source_platform="github",
-            source_url=source_url or raw_url,
-            title=title[:180],
-            content_blocks=[{"type": "text", "text": text, "order": 0, "source_ref": source_url or raw_url}],
-            extraction_quality="high" if text.strip() else "low",
-            metadata={"outbound_links": links},
-        )
+        text = http_get(raw_url, timeout=20)[2]
+        title = (m.group(1).strip() if (m := re.search(r"^#\s+(.+)$", text, flags=re.MULTILINE)) else (raw_url.rsplit("/", 1)[-1] or raw_url))
+        src = source_url or raw_url
+        return ChannelContent(source_platform="github", source_url=src, title=title[:180], content_blocks=[{"type": "text", "text": text, "order": 0, "source_ref": src}], extraction_quality="high" if text.strip() else "low", metadata={"outbound_links": extract_markdown_links(text)})
 
     def _fetch_repo(self, owner: str, repo: str, url: str, parts: list[str]) -> ChannelContent:
         ref = parts[3] if len(parts) >= 4 and parts[2] == "tree" else ""
-        description = ""
-        topics: list[str] = []
-        html_links: list[dict[str, str]] = []
-        html_title = f"{owner}/{repo}"
-
-        # Optional authenticated REST metadata when user explicitly configured a PAT.
-        gh_pat = (os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN") or "").strip()
-        if gh_pat:
+        description, topics, html_links, title = "", [], [], f"{owner}/{repo}"
+        if (pat := (os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN") or "").strip()):
             try:
-                api_data = http_get_json(
-                    f"https://api.github.com/repos/{owner}/{repo}",
-                    headers={"Authorization": f"Bearer {gh_pat}"},
-                    timeout=15,
-                )
-                description = str(api_data.get("description") or "").strip()
-                topics = list(api_data.get("topics") or [])
-                if not ref and api_data.get("default_branch"):
-                    ref = str(api_data["default_branch"])
-                if api_data.get("homepage"):
-                    html_links.append({"url": str(api_data["homepage"]), "text": "Homepage"})
+                api = http_get_json(f"https://api.github.com/repos/{owner}/{repo}", headers={"Authorization": f"Bearer {pat}"}, timeout=15)
+                description, topics, ref = str(api.get("description") or "").strip(), list(api.get("topics") or []), ref or str(api.get("default_branch") or "")
+                if api.get("homepage"):
+                    html_links.append({"url": str(api["homepage"]), "text": "Homepage"})
             except Exception:
                 pass
-
-        # Fetch HTML page for description/topics/about links (no rate-limit 403).
-        readme_from_html = ""
+        readme_html = ""
         try:
-            _code, _final, html = http_get(url, timeout=20, impersonate=True)
-            soup = BeautifulSoup(html, "html.parser")
-            meta_desc = soup.find("meta", attrs={"name": "description"})
-            if meta_desc and meta_desc.get("content") and not description:
-                description = str(meta_desc["content"]).strip()
-            for tag in soup.select("a.topic-tag"):
-                t = tag.get_text(" ", strip=True)
-                if t and t not in topics:
-                    topics.append(t)
-            for a in soup.select("div.BorderGrid a[href^='http']"):
-                href = str(a.get("href") or "").strip()
-                if href:
-                    html_links.append({"url": href, "text": a.get_text(" ", strip=True)[:100]})
-            article = soup.select_one("article.markdown-body")
-            if article:
-                readme_from_html = article.get_text("\n", strip=True)
+            soup = BeautifulSoup(http_get(url, timeout=20, impersonate=True)[2], "html.parser")
+            if not description and (md := soup.find("meta", attrs={"name": "description"})) and md.get("content"):
+                description = str(md["content"]).strip()
+            topics.extend(t for el in soup.select("a.topic-tag") if (t := el.get_text(" ", strip=True)) and t not in topics)
+            html_links.extend({"url": str(a["href"]), "text": a.get_text(" ", strip=True)[:100]} for a in soup.select("div.BorderGrid a[href^='http']") if a.get("href"))
+            if (art := soup.select_one("article.markdown-body")):
+                readme_html = art.get_text("\n", strip=True)
         except Exception:
             pass
-
-        # Prefer raw Markdown README for clean structure + exact links.
         readme_md = ""
-        candidates = (
-            [f"{ref}/README.md", f"{ref}/readme.md"]
-            if ref
-            else [
-                "HEAD/README.md",
-                "main/README.md",
-                "master/README.md",
-                "main/readme.md",
-                "master/readme.md",
-                "HEAD/README.zh-CN.md",
-            ]
-        )
-        for suffix in candidates:
-            raw_url = f"https://raw.githubusercontent.com/{owner}/{repo}/{suffix}"
+        for suffix in ([f"{ref}/README.md", f"{ref}/readme.md"] if ref else ["HEAD/README.md", "main/README.md", "master/README.md", "main/readme.md", "master/readme.md", "HEAD/README.zh-CN.md"]):
             try:
-                _code, _final, candidate_text = http_get(raw_url, timeout=15)
-                if candidate_text and candidate_text.strip():
-                    readme_md = candidate_text.strip()
+                if (cand := http_get(f"https://raw.githubusercontent.com/{owner}/{repo}/{suffix}", timeout=15)[2].strip()):
+                    readme_md = cand
                     break
             except Exception:
                 continue
-
-        body_core = readme_md or readme_from_html
+        body_core = readme_md or readme_html
         if not body_core and not description:
-            return ChannelContent(
-                source_platform="github",
-                source_url=url,
-                title=html_title,
-                extraction_quality="failed",
-                metadata={"error": "failed to fetch GitHub repository README or HTML"},
-            )
-
-        lines = [f"# {html_title}"]
-        if description:
-            lines.append(f"\n> {description}")
-        if topics:
-            lines.append(f"\nTopics: {', '.join(topics[:15])}")
-        lines.append(f"\nRepository: https://github.com/{owner}/{repo}")
-        if body_core:
-            lines.append("\n## README\n\n" + body_core)
-        full_text = "\n".join(lines).strip()
-
-        outbound = html_links + extract_markdown_links(body_core)
-        return ChannelContent(
-            source_platform="github",
-            source_url=url,
-            title=html_title,
-            author=owner,
-            content_blocks=[{"type": "text", "text": full_text, "order": 0, "source_ref": url}],
-            extraction_quality="high" if readme_md else "medium",
-            metadata={"repo": f"{owner}/{repo}", "topics": topics, "outbound_links": outbound[:30]},
-        )
+            return fail_content("github", url, "failed to fetch GitHub repository README or HTML", title=title)
+        lines = [f"# {title}", *([f"\n> {description}"] if description else []), *([f"\nTopics: {', '.join(topics[:15])}"] if topics else []), f"\nRepository: https://github.com/{owner}/{repo}", *(["\n## README\n\n" + body_core] if body_core else [])]
+        return ChannelContent(source_platform="github", source_url=url, title=title, author=owner, content_blocks=[{"type": "text", "text": "\n".join(lines).strip(), "order": 0, "source_ref": url}], extraction_quality="high" if readme_md else "medium", metadata={"repo": title, "topics": topics, "outbound_links": (html_links + extract_markdown_links(body_core))[:30]})
 
     def _fetch_html_discussion(self, url: str, title_fallback: str) -> ChannelContent:
-        _code, _final, html = http_get(url, timeout=20, impersonate=True)
-        soup = BeautifulSoup(html, "html.parser")
-        title_el = soup.select_one("bdi.js-issue-title") or soup.select_one("h1") or soup.title
-        title = title_el.get_text(" ", strip=True) if title_el else title_fallback
-
-        comments: list[str] = []
-        links: list[dict[str, str]] = []
-        for idx, block in enumerate(soup.select(".comment-body, .markdown-body")):
-            if idx >= 15:
-                break
-            for a in block.find_all("a", href=True):
-                href = str(a.get("href") or "").strip()
-                if href.startswith(("http://", "https://")):
-                    links.append({"url": href, "text": a.get_text(" ", strip=True)[:120]})
-            text = block.get_text("\n", strip=True)
-            if text:
-                comments.append(text)
-
+        soup = BeautifulSoup(http_get(url, timeout=20, impersonate=True)[2], "html.parser")
+        t_el = soup.select_one("bdi.js-issue-title") or soup.select_one("h1") or soup.title
+        title = t_el.get_text(" ", strip=True) if t_el else title_fallback
+        comments, links = [], []
+        for b in soup.select(".comment-body, .markdown-body")[:15]:
+            links.extend({"url": str(a["href"]), "text": a.get_text(" ", strip=True)[:120]} for a in b.find_all("a", href=True) if str(a.get("href") or "").startswith(("http://", "https://")))
+            if (txt := b.get_text("\n", strip=True)):
+                comments.append(txt)
         if not comments:
-            return ChannelContent(
-                source_platform="github",
-                source_url=url,
-                title=title,
-                extraction_quality="failed",
-                metadata={"error": "no GitHub content body found"},
-            )
-
-        body = f"# {title}\n\nSource: {url}\n\n" + "\n\n---\n\n".join(comments)
-        return ChannelContent(
-            source_platform="github",
-            source_url=url,
-            title=title[:180],
-            content_blocks=[{"type": "text", "text": body, "order": 0, "source_ref": url}],
-            extraction_quality="high",
-            metadata={"outbound_links": links[:30]},
-        )
+            return fail_content("github", url, "no GitHub content body found", title=title)
+        return ChannelContent(source_platform="github", source_url=url, title=title[:180], content_blocks=[{"type": "text", "text": f"# {title}\n\nSource: {url}\n\n" + "\n\n---\n\n".join(comments), "order": 0, "source_ref": url}], extraction_quality="high", metadata={"outbound_links": links[:30]})
 
 
 register_adapter(GitHubAdapter())

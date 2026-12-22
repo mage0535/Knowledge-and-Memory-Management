@@ -1,14 +1,9 @@
-"""Channel adapter framework for defended-platform content ingestion.
-
-Every adapter emits normalized ContentBlock lists so downstream
-processing (analysis, note generation, retrieval) remains channel-agnostic.
-"""
+"""Channel adapter registry and helpers for KMM content ingestion."""
 
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
-from datetime import datetime
 from typing import Any
 
 
@@ -27,23 +22,23 @@ class ChannelContent:
 
 
 class ChannelAdapter(ABC):
-    """Base class for platform-specific content adapters."""
-
     platform: str = "generic"
 
     @abstractmethod
-    def can_handle(self, url_or_id: str) -> bool:
-        """Check if this adapter can handle the given URL or identifier."""
-        ...
+    def can_handle(self, url_or_id: str) -> bool: ...
 
     @abstractmethod
-    def fetch(self, url_or_id: str) -> ChannelContent:
-        """Fetch and normalize content from the platform."""
-        ...
+    def fetch(self, url_or_id: str) -> ChannelContent: ...
 
     def normalize(self, content: ChannelContent) -> list[dict[str, Any]]:
-        """Convert ChannelContent to normalized ContentBlock list."""
         return content.content_blocks
+
+
+def fail_content(platform: str, url: str, error: str, *, title: str = "", blocked: bool = False) -> ChannelContent:
+    meta: dict[str, Any] = {"error": error}
+    if blocked:
+        meta["blocked"] = True
+    return ChannelContent(source_platform=platform, source_url=url, title=title or f"{platform} error", extraction_quality="failed", metadata=meta)
 
 
 CHANNEL_REGISTRY: dict[str, ChannelAdapter] = {}
@@ -59,16 +54,13 @@ def resolve_adapter(platform: str) -> ChannelAdapter | None:
 
 def collect_from_channel(platform: str, url_or_id: str) -> ChannelContent | None:
     adapter = resolve_adapter(platform)
-    if adapter and adapter.can_handle(url_or_id):
-        return adapter.fetch(url_or_id)
-    return None
+    return adapter.fetch(url_or_id) if adapter and adapter.can_handle(url_or_id) else None
 
 
 def list_supported_platforms() -> list[str]:
     return list(CHANNEL_REGISTRY.keys())
 
 
-# Auto-register built-in adapters (optional, may fail if deps missing)
 for _mod in ("x", "github", "zhihu", "juejin", "arxiv", "hackernews", "wechat", "reddit", "csdn", "xiaohongshu"):
     try:
         __import__(f"knowledge_collector.channels.{_mod}", fromlist=["_"])

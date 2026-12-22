@@ -118,8 +118,8 @@ def test_wechat_adapter_can_handle():
 
 
 def test_video_adapter_registry():
-    from knowledge_collector.video_adapter import VIDEO_ADAPTERS
-    assert isinstance(VIDEO_ADAPTERS, dict)
+    from knowledge_collector.video import SUPPORTED_PLATFORMS
+    assert isinstance(SUPPORTED_PLATFORMS, dict) and len(SUPPORTED_PLATFORMS) >= 5
 
 
 def test_sensitive_scan_knowledge_json_scan(tmp_path: Path):
@@ -221,34 +221,25 @@ def test_xiaohongshu_adapter_can_handle():
     assert not adapter.can_handle("https://example.com")
 
 
-def test_sidecar_indexer_builds_rows(tmp_path: Path):
-    from knowledge_collector.sidecar_indexer import build_knowledge_object_rows
+def test_fts_index_sync_and_special_chars(tmp_path: Path):
+    from notes_rag.index import LocalNotesIndex, default_index_path, escape_fts_query
 
     notes_dir = tmp_path / "notes"
-    notes_dir.mkdir()
-    kj = notes_dir / "test.knowledge.json"
-    kj.write_text(
-        '{"object_id":"ko-test-abc","title":"Test","summary":"summary","keywords":["k","v"],'
-        '"concepts":[],"claims":[],"action_items":[],"risks":[],'
-        '"quality":{"score":0.8},"schema_version":"kmm.knowledge_object.v1",'
-        '"created_at":"2026-01-01T00:00:00Z","language":"en"}',
-        encoding="utf-8",
-    )
-    rows, fts_rows = build_knowledge_object_rows(notes_dir, 123.0)
-    assert len(rows) == 1
-    assert rows[0][0] == "ko-test-abc"
-    assert rows[0][10] == 0.8
+    tech_dir = notes_dir / "Technology" / "Agent"
+    tech_dir.mkdir(parents=True)
+    md_file = tech_dir / "Agent.md"
+    md_file.write_text("# Agent Memory\n\nHybrid retrieval with gpt-6 OR NOT SQLite FTS5.", encoding="utf-8")
 
+    db_path = default_index_path(notes_dir)
+    assert not db_path.is_relative_to(notes_dir)
+    idx = LocalNotesIndex(notes_dir, db_path, sync_ttl=0.0)
+    assert '"gpt"' in escape_fts_query("gpt-6 OR NOT")
+    hits = idx.search("gpt-6 OR NOT retrieval")
+    assert hits and hits[0]["title"] == "Agent"
 
-def test_sidecar_indexer_signature_detects_changes(tmp_path: Path):
-    from knowledge_collector.sidecar_indexer import compute_knowledge_objects_signature
-
-    notes_dir = tmp_path / "notes"
-    notes_dir.mkdir(exist_ok=True)
-    sig1 = compute_knowledge_objects_signature(notes_dir)
-    (notes_dir / "a.knowledge.json").write_text('{"title":"A"}', encoding="utf-8")
-    sig2 = compute_knowledge_objects_signature(notes_dir)
-    assert sig1 != sig2
+    md_file.unlink()
+    idx.sync(force=True)
+    assert idx.search("retrieval") == []
 
 
 def test_channel_registry_includes_all():

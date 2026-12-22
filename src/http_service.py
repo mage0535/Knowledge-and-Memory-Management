@@ -1,10 +1,5 @@
 #!/usr/bin/env python3
-"""Unified HTTP + MCP service daemon for KMM v0.3.0.
-
-Exposes Bearer-authenticated JSON endpoints on loopback (`127.0.0.1:18860`)
-so sandboxed local clients (such as multi-agent sandboxes and Hermes) share
-one extraction/refinement/sync engine cleanly.
-"""
+"""Hardened unified HTTP + MCP service daemon for KMM v0.4.0."""
 
 from __future__ import annotations
 
@@ -15,9 +10,9 @@ import json
 import os
 from pathlib import Path
 import sys
+import threading
 from typing import Any
 from urllib.parse import urlparse
-
 
 REPO = Path(__file__).resolve().parent.parent
 if str(REPO / "src") not in sys.path:
@@ -26,38 +21,44 @@ if str(REPO / "src") not in sys.path:
 from knowledge_collector.pipeline import ingest_link
 from knowledge_collector.taxonomy import load_taxonomy
 from mcp_server import SERVER_INFO, TOOLS, handle_tool_call, process_rpc_request
+from runtime_support import http_request_context
 
 
 def load_service_token() -> str:
-    val = os.environ.get("KMM_SERVICE_TOKEN", "").strip()
-    if val:
+    if (val := os.environ.get("KMM_SERVICE_TOKEN", "").strip()):
         return val
-    token_file = os.environ.get("KMM_SERVICE_TOKEN_FILE", "").strip()
-    if token_file and Path(token_file).is_file():
-        return Path(token_file).read_text(encoding="utf-8").strip()
-    return ""
+    tf = os.environ.get("KMM_SERVICE_TOKEN_FILE", "").strip()
+    return Path(tf).read_text(encoding="utf-8").strip() if (tf and Path(tf).is_file()) else ""
 
 
 def _is_authorized(headers: Any, expected_token: str) -> bool:
     if not expected_token:
         return True
-    auth_header = str(headers.get("Authorization") or "").strip()
-    expected_header = f"Bearer {expected_token}"
-    return hmac.compare_digest(auth_header.encode("utf-8"), expected_header.encode("utf-8"))
+    return hmac.compare_digest(str(headers.get("Authorization") or "").strip().encode("utf-8"), f"Bearer {expected_token}".encode("utf-8"))
 
 
-def create_service_server(
-    host: str | None = None,
-    port: int | None = None,
-    *,
-    token: str | None = None,
-) -> ThreadingHTTPServer:
-    bind_host = host or os.environ.get("KMM_SERVICE_HOST", "127.0.0.1")
-    bind_port = port if port is not None else int(os.environ.get("KMM_SERVICE_PORT", "18860"))
-    expected_bearer = load_service_token() if token is None else token
+class _HardenedHTTPServer(ThreadingHTTPServer):
+    daemon_threads, allow_reuse_address, request_queue_size = True, True, 32
+
+
+def create_service_server(host: str | None = None, port: int | None = None, *, token: str | None = None, allow_unauth: bool = False, anonymous: bool = False) -> ThreadingHTTPServer:
+    bind_host, bind_port = host or os.environ.get("KMM_SERVICE_HOST", "127.0.0.1"), port if port is not None else int(os.environ.get("KMM_SERVICE_PORT", "18860"))
+    expected = "" if anonymous else (load_service_token() if token is None else token)
+    if not expected and not (allow_unauth or anonymous) and os.environ.get("KMM_ALLOW_UNAUTHENTICATED", "").strip() != "1":
+        raise RuntimeError("KMM service requires KMM_SERVICE_TOKEN or KMM_SERVICE_TOKEN_FILE (fail-closed)")
+
+    req_sem = threading.BoundedSemaphore(max(1, int(os.environ.get("KMM_MAX_CONCURRENT_REQUESTS", "16"))))
+    sock_timeout = float(os.environ.get("KMM_HTTP_SOCKET_TIMEOUT", "30"))
 
     class KmmServiceHandler(BaseHTTPRequestHandler):
-        server_version = "KMMService/0.3"
+        server_version = "KMMService/0.4"
+
+        def setup(self) -> None:
+            super().setup()
+            try:
+                self.connection.settimeout(sock_timeout)
+            except OSError:
+                pass
 
         def _write_json(self, status: HTTPStatus, payload: Any) -> None:
             body = json.dumps(payload, ensure_ascii=False, default=str).encode("utf-8")
@@ -71,115 +72,85 @@ def create_service_server(
             length = int(self.headers.get("Content-Length", "0") or 0)
             if length < 0 or length > 2 * 1024 * 1024:
                 raise ValueError("request body length invalid or too large")
-            raw = self.rfile.read(length) if length > 0 else b"{}"
-            parsed = json.loads(raw.decode("utf-8"))
+            parsed = json.loads((self.rfile.read(length) if length > 0 else b"{}").decode("utf-8"))
             if not isinstance(parsed, dict):
                 raise ValueError("JSON object expected")
             return parsed
 
         def _require_auth(self) -> bool:
-            if _is_authorized(self.headers, expected_bearer):
+            if _is_authorized(self.headers, expected):
                 return True
             self._write_json(HTTPStatus.UNAUTHORIZED, {"ok": False, "error": "unauthorized"})
             return False
 
         def do_GET(self) -> None:
-            req_path = urlparse(self.path).path
-            if req_path in ("/", "/health"):
-                if not self._require_auth():
-                    return
-                cfg = load_taxonomy()
-                self._write_json(
-                    HTTPStatus.OK,
-                    {
-                        "ok": True,
-                        "status": "ok",
-                        "version": SERVER_INFO["version"],
-                        "categories": list(cfg.allowed_names),
-                        "fallback_category": cfg.fallback_category,
-                        "tools": sorted(TOOLS.keys()),
-                    },
-                )
+            if not self._require_auth():
                 return
-            if req_path == "/categories":
-                if not self._require_auth():
-                    return
+            req_path = urlparse(self.path).path
+            if req_path in ("/", "/health", "/categories"):
                 cfg = load_taxonomy()
-                self._write_json(
-                    HTTPStatus.OK,
-                    {
-                        "ok": True,
-                        "categories": list(cfg.allowed_names),
-                        "fallback_category": cfg.fallback_category,
-                        "confidence_threshold": cfg.confidence_threshold,
-                    },
-                )
+                base = {"ok": True, "categories": list(cfg.allowed_names), "fallback_category": cfg.fallback_category}
+                extra = {"confidence_threshold": cfg.confidence_threshold} if req_path == "/categories" else {"status": "ok", "version": SERVER_INFO["version"], "transport": "http", "tools": sorted(TOOLS)}
+                self._write_json(HTTPStatus.OK, {**base, **extra})
                 return
             self._write_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "not found"})
 
         def do_POST(self) -> None:
             if not self._require_auth():
                 return
-            req_path = urlparse(self.path).path
+            if not req_sem.acquire(blocking=False):
+                self._write_json(HTTPStatus.SERVICE_UNAVAILABLE, {"ok": False, "error": "server busy; concurrent request limit reached"})
+                return
             try:
-                body = self._read_json()
-            except Exception as exc:
-                self._write_json(
-                    HTTPStatus.BAD_REQUEST,
-                    {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": str(exc)}},
-                )
-                return
-
-            if req_path in ("/mcp", "/rpc"):
-                resp = process_rpc_request(body)
-                self._write_json(HTTPStatus.OK, resp if resp is not None else {"jsonrpc": "2.0", "result": {}})
-                return
-
-            if req_path == "/v1/ingest":
-                url_or_path = str(body.get("url_or_path") or body.get("url") or "").strip()
-                if not url_or_path:
-                    self._write_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "url_or_path is required"})
-                    return
+                req_path = urlparse(self.path).path
                 try:
-                    result = ingest_link(
-                        url_or_path,
-                        category=body.get("category"),
-                        topic=body.get("topic"),
-                        tags=body.get("tags"),
-                        expand_citations_flag=bool(body.get("expand_citations", True)),
-                        max_citations=int(body.get("max_citations", 5)),
-                        enrich_local_flag=bool(body.get("enrich_local", True)),
-                        enrich_web_flag=bool(body.get("enrich_web", False)),
-                        use_llm=bool(body.get("use_llm", True)),
-                        include_keyframes=bool(body.get("include_keyframes", False)),
-                        strategy=str(body.get("strategy", "auto")),
-                        sync_remote=body.get("sync_remote"),
-                        dry_run=bool(body.get("dry_run", False)),
-                    )
-                    self._write_json(HTTPStatus.OK, result)
+                    body = self._read_json()
                 except Exception as exc:
-                    self._write_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
-                return
+                    self._write_json(HTTPStatus.BAD_REQUEST, {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": str(exc)}})
+                    return
 
-            if req_path.startswith("/v1/tools/"):
-                tool_name = req_path[len("/v1/tools/"):].strip("/")
-                args = body["arguments"] if isinstance(body.get("arguments"), dict) else body
-                result = handle_tool_call(tool_name, args)
-                self._write_json(HTTPStatus.OK, result)
-                return
-
-            self._write_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "not found"})
+                with http_request_context(True):
+                    if req_path in ("/", "/mcp", "/rpc"):
+                        resp = process_rpc_request(body)
+                        self._write_json(HTTPStatus.OK, resp if resp is not None else {"jsonrpc": "2.0", "result": {}})
+                        return
+                    if req_path == "/v1/ingest":
+                        if not (uop := str(body.get("url_or_path") or body.get("url") or "").strip()):
+                            self._write_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "url_or_path is required"})
+                            return
+                        try:
+                            res = ingest_link(
+                                uop, category=body.get("category"), topic=body.get("topic"), tags=body.get("tags"),
+                                expand_citations_flag=bool(body.get("expand_citations", True)), max_citations=max(0, min(int(body.get("max_citations", 5)), 10)),
+                                enrich_local_flag=bool(body.get("enrich_local", True)), enrich_web_flag=bool(body.get("enrich_web", False)),
+                                use_llm=bool(body.get("use_llm", True)), include_keyframes=bool(body.get("include_keyframes", False)),
+                                strategy=str(body.get("strategy", "auto")), sync_remote=body.get("sync_remote"), dry_run=bool(body.get("dry_run", False)),
+                            )
+                            self._write_json(HTTPStatus.OK, res)
+                        except PermissionError as exc:
+                            self._write_json(HTTPStatus.FORBIDDEN, {"ok": False, "error": str(exc)})
+                        except ValueError as exc:
+                            self._write_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
+                        except Exception as exc:
+                            self._write_json(HTTPStatus.BAD_GATEWAY, {"ok": False, "error": str(exc)})
+                        return
+                    if req_path.startswith("/v1/tools/"):
+                        args = body["arguments"] if isinstance(body.get("arguments"), dict) else body
+                        self._write_json(HTTPStatus.OK, handle_tool_call(req_path[len("/v1/tools/"):].strip("/"), args))
+                        return
+                self._write_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "not found"})
+            finally:
+                req_sem.release()
 
         def log_message(self, format: str, *args: Any) -> None:
             return
 
-    return ThreadingHTTPServer((bind_host, bind_port), KmmServiceHandler)
+    return _HardenedHTTPServer((bind_host, bind_port), KmmServiceHandler)
 
 
 def main() -> int:
     server = create_service_server()
-    host, port = server.server_address
-    print(f"KMM HTTP+MCP service listening on http://{host}:{port}", flush=True)
+    print(f"KMM HTTP+MCP service listening on http://{server.server_address[0]}:{server.server_address[1]}", flush=True)
     try:
         server.serve_forever()
     except KeyboardInterrupt:

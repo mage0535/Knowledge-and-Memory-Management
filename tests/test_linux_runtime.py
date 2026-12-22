@@ -71,21 +71,21 @@ def test_nightly_maintenance_runs_public_scripts():
     content = (REPO / "scripts" / "nightly_maintenance.py").read_text(encoding="utf-8")
     assert "knowledge_discovery.py" in content
     assert "onedrive_bidirectional_sync.sh" in content
-    assert "lightweight_recall.py" in content
+    assert "kmm_cli.py" in content
 
 
 def test_doc_parse_router_prefers_fast_first_chain():
-    content = (REPO / "scripts" / "doc_parse_router.py").read_text(encoding="utf-8")
-    assert "parse_with_liteparse" in content
-    assert "parse_with_markitdown" in content
-    assert "parse_with_pdftotext" in content
+    content = (REPO / "src" / "kmm_cli.py").read_text(encoding="utf-8")
+    assert "liteparse" in content
+    assert "markitdown" in content
+    assert "pdftotext" in content
 
 
 def test_lightweight_recall_uses_parallel_layer_execution():
-    content = (REPO / "scripts" / "lightweight_recall.py").read_text(encoding="utf-8")
+    content = (REPO / "src" / "notes_rag" / "__init__.py").read_text(encoding="utf-8")
     assert "ThreadPoolExecutor" in content
-    assert 'KMM_HINDSIGHT_TIMEOUT' in content
-    assert 'KMM_GBRAIN_TIMEOUT' in content
+    assert "hindsight" in content
+    assert "gbrain" in content
 
 
 def test_book_cache_manager_can_rebuild_index(tmp_path: Path):
@@ -111,7 +111,7 @@ def test_install_script_deploys_linux_runtime_scripts():
     manifest = (REPO / "configs" / "managed_scripts.txt").read_text(encoding="utf-8")
     for name in (
         "book_cache_manager.py",
-        "doc_parse_router.py",
+        "kmm_cli.py",
         "nightly_maintenance.py",
         "onedrive_bidirectional_sync.sh",
     ):

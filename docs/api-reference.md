@@ -1,12 +1,29 @@
 # KMM API Reference
 
-Version 0.3.0
+Version 0.4.0
 
-## Unified Pipeline & Taxonomy (v0.3.0)
+## Unified Pipeline, Caching, Security & Indexing (v0.4.0)
 
-### `ingest_link(url_or_path, *, category=None, topic=None, expand_citations_flag=True, enrich_local_flag=True, enrich_web_flag=False, use_llm=True, sync_remote=None, dry_run=False) -> dict`
+### `ingest_link(url_or_path, *, category=None, topic=None, tags=None, expand_citations_flag=True, max_citations=5, enrich_local_flag=True, enrich_web_flag=False, use_llm=True, include_keyframes=False, strategy="auto", sync_remote=None, dry_run=False, use_cache=None) -> dict`
 
-End-to-end link/document ingestion: extraction -> depth-1 outbound citation expansion -> local/web enrichment -> closed-set taxonomy classification -> structured Obsidian note `<notes_root>/<category>/<topic>/<topic>.md` -> optional allowlisted cloud sync.
+End-to-end link/document ingestion: bounded URL extraction cache (`KMM_EXTRACT_CACHE_TTL`) -> parallel `ThreadPoolExecutor` depth-1 outbound citation expansion, LLM/rule analysis, and local/web enrichment -> closed-set taxonomy classification -> atomic collision-safe Obsidian note `<notes_root>/<category>/<topic>/<topic>.md` (`invalidate_notes_index`) -> optional allowlisted cloud sync (`KMM_ASYNC_SYNC=1` background option).
+
+### `LocalNotesIndex` & `notes_rag.index`
+
+- `default_index_path(notes_root) -> Path`: Places the incremental SQLite WAL + FTS5 database outside `notes_root` (`notes_root.parent / ".kmm_fts.sqlite3"`) so OneDrive/rclone sync never picks up database files.
+- `get_notes_index(notes_root)` / `invalidate_notes_index(notes_root=None)`: Thread-safe FTS5 index lookup and write-time invalidation with `contextlib.closing` connection cleanup.
+- `escape_fts_query(query, max_terms=8) -> str`: Escapes user queries into quoted FTS5 tokens to prevent operator syntax injection.
+- `NotesRAGManager._search_local_markdown(query, domains=None)`: Rejects directory-traversal `domains` escaping `notes_root` via `ValueError`.
+
+### Security, SSRF & Runtime Controls (`runtime_support.py`, `channels/_http.py`, `http_service.py`)
+
+- `validate_public_url(url, *, check_dns=True) -> str`: Rejects non-HTTP(S) schemes, loopback/private/CGNAT/link-local/metadata IPs, and SSRF redirects (enforced across manual 7-hop redirect loops; bypasses DNS lookup only when explicit env proxies are active while still blocking literal private IPs/hostnames). Set `KMM_ALLOW_PRIVATE_URLS=1` only for local tests.
+- `validate_local_path_for_context(path) -> Path`: Under HTTP service requests (`http_request_context(True)`), blocks local file reads outside `KMM_ALLOWED_LOCAL_ROOTS` with `PermissionError`.
+- `src/http_service.py`: Fail-closed Bearer token enforcement (`KMM_SERVICE_TOKEN` or `KMM_SERVICE_TOKEN_FILE`); `GET /health` returns `401` unauthenticated and `200` (`version: "0.4.0"`) when authorized; `POST /v1/ingest` maps SSRF `ValueError` -> `400`, disallowed local path `PermissionError` -> `403`, and valid requests -> `200`.
+
+### Unified CLI (`scripts/kmm_cli.py` / `src/kmm_cli.py`)
+
+Consolidates 10 operational subcommands under one entrypoint: `analyze`, `fetch`, `parse`, `recall`, `shadow-compare`, `gbrain-orphans`, `gbrain-compact`, `book-index`, `distill`, `gray-validate`.
 
 ### `classify_category(title, content="", *, requested_category=None, config=None) -> tuple[str, float, str]`
 
@@ -353,11 +370,11 @@ Tool names (13 tools):
 
 ---
 
-## Compiled Checksums
+## Compiled Checksums & Verification
 
 ```bash
-python -m compileall src scripts tests
-pytest -q                        # 135 passed
-python scripts/kmm_e2e_smoke.py  # end-to-end validation
-python scripts/sensitive_scan.py # privacy scan
+python3 -m compileall -q src scripts tests
+pytest -q                          # 141 passed (v0.4.0 baseline)
+python3 scripts/kmm_e2e_smoke.py   # end-to-end validation
+python3 scripts/sensitive_scan.py  # privacy scan
 ```
