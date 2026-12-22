@@ -17,7 +17,7 @@
 
 ## v0.3.0 核心升级亮点
 
-- **统一全模态流水线 (`ingest_link`)**：输入任意网页/社交/论文/视频/文档链接 → 优先匹配专用渠道适配器（**X/Twitter 含 X 长文、GitHub、知乎、掘金、arXiv、Reddit JSON/RSS、Hacker News、微信公众号、CSDN、小红书**）或 `trafilatura`/`readability`/`curl_cffi`/Scrapling/`r.jina.ai` 采集正文（自动拦截 JS 空壳与反爬验证页）→ 视频支持 **YouTube / B站 / 抖音 / TikTok / 快手**（含短链解析、国内直连与海外代理分流、`--js-runtimes node`、字幕与 `faster-whisper` 离线优先 ASR、可选关键帧 RapidOCR）→ 引用/参考链 depth-1 展开 → 本地 `[[双向链接]]` 与联网延伸 → Map-Reduce 精炼。
+- **统一全模态流水线 (`ingest_link`)**：输入任意网页/社交/论文/视频/文档链接 → 优先匹配专用渠道适配器（**X/Twitter 含 X 长文、GitHub、知乎官方 JSON API、掘金、arXiv、Reddit（无 Cookie AnySearch 提取 + Arctic Shift/PullPush 归档回落，可选 OAuth2/Cookie）、Hacker News、微信公众号、CSDN、小红书**）或 `trafilatura`/`readability`/`curl_cffi`/Scrapling/`r.jina.ai` 采集正文（自动拦截 JS 空壳与反爬验证页）→ 视频支持 **YouTube / B站 / 抖音 / TikTok / 快手**（含短链解析、国内直连与海外代理分流、`ALL_PROXY`/`HTTPS_PROXY` 透传、`--js-runtimes node`、抖音无 Cookie H5 `iesdouyin.com` Safari iOS 模拟与无水印直链、快手 `visionVideoDetail` GraphQL 兜底、`curl_cffi` 流式媒体下载、字幕与 `faster-whisper` 离线优先 ASR、可选关键帧 RapidOCR）→ 引用/参考链 depth-1 展开 → 本地 `[[双向链接]]` 与联网延伸 → Map-Reduce 精炼。
 - **封闭式分类与路径安全 (`taxonomy.py`)**：支持通过 `KMM_TAXONOMY_FILE`（模板见 `configs/taxonomy.example.yaml`）配置固定一级分类白名单，规范化输出 `<notes_root>/<Category>/<Topic>/<Topic>.md`，并通过 `KMM_ALLOWED_REMOTE_PREFIXES` 严格拦截未授权云盘路径。
 - **Docling + RapidOCR + Trafilatura + Scrapling 集成**：网页默认 `output_format="markdown", include_links=True` 保留原始引用；文档路由优先 `docling` 处理复杂与扫描 PDF（仅缓存成功解析结果）。
 - **完整 MCP v2 & 本地 HTTP 服务 (`src/http_service.py` + `scripts/kmm_mcp_proxy.py`)**：支持完整 MCP `initialize` / `tools/list` / `tools/call`（13 个工具），并提供带 Bearer Token 鉴权的 loopback HTTP 服务供多智能体与沙箱工作台共享调用。
@@ -109,11 +109,11 @@
 
 ### 📝 文章/社交渠道（10 适配器）
 
-X / Twitter（含 X Long Articles 长文）/ GitHub（仓库 README、Blob、Issue/PR、Gist）/ 知乎专栏与问答 / 稀土掘金 / arXiv（Atom + HTML5 章节）/ 微信公众号 / Reddit（JSON + Atom RSS）/ Hacker News / CSDN / 小红书（图文+OCR）
+X / Twitter（含 X Long Articles 长文）/ GitHub（仓库 README、Blob、Issue/PR、Gist）/ 知乎（专栏文章 / 单条回答 / 问题高赞回答官方 JSON API + `js-initialData` 回落，支持可选 `KMM_ZHIHU_COOKIE_FILE`）/ 稀土掘金 / arXiv（Atom + HTML5 章节）/ 微信公众号 / Reddit（无 Cookie 优先走 `AnySearchClient.extract_detail()` 实时正文/评论与版块提取，自动清洗 UI/广告；已删帖自动回落 Arctic Shift 直连 `/api/comments/tree` 与 PullPush 8s 兜底；支持可选 OAuth2 / `KMM_REDDIT_COOKIE_FILE` + `old.reddit.com` HTML / `KMM_REDDIT_PROXY`）/ Hacker News / CSDN / 小红书（图文+OCR）
 
 ### 🎬 知识视频平台（5 平台 + 短链解析）
 
-YouTube（含 `youtu.be`、`/shorts`）/ Bilibili（含 `b23.tv`）/ 抖音（含 `v.douyin.com`、`iesdouyin.com`）/ TikTok（含 `vm/vt.tiktok.com`）/ 快手（含 `v.kuaishou.com`）；支持国内直连与海外视频代理分流、平台 Cookie 文件环境变量配置与 SSR 兜底。
+YouTube（含 `youtu.be`、`/shorts`）/ Bilibili（含 `b23.tv`）/ 抖音（含 `v.douyin.com`、`iesdouyin.com`，支持无 Cookie H5 移动端分享页 + Safari iOS TLS 模拟 + `_ROUTER_DATA` 无水印 `playwm -> play` 直链 ASR）/ TikTok（含 `vm/vt.tiktok.com`）/ 快手（含 `v.kuaishou.com`，支持 `visionVideoDetail` GraphQL 兜底与 `KMM_KUAISHOU_COOKIES_FILE`）；支持国内直连与海外视频代理分流（全量透传 `ALL_PROXY`/`HTTPS_PROXY`）、`curl_cffi` 流式下载、平台 Cookie 文件环境变量配置与 SSR 兜底。
 
 ### 🔬 知识分析（7 工具）
 
@@ -333,6 +333,7 @@ knowledge-discovery（自动化）
 
 | 函数 | 功能 |
 |------|------|
+| `ingest_link(url_or_path, ...)` | 统一全模态采集、引用展开、延伸、封闭分类归档与可选云同步 |
 | `collect_web(url)` | 采集网页内容并入库 |
 | `collect_video(url)` | 采集视频内容（OCR+ASR） |
 | `collect_article(source, keyword)` | 采集文章内容 |
@@ -360,6 +361,8 @@ knowledge-discovery（自动化）
 |------|------|
 | `augmented_search(query, domain)` | 本地优先 + AnySearch 回落 |
 | `augmented_search.list_domains()` | 查询 AnySearch 全部垂直领域 |
+| `AnySearchClient.extract_detail(url)` | 提取结构化网页/Reddit 内容（返回 `{url, title, content}`） |
+| `AnySearchClient.extract(url)` | 提取清洗后的纯 Markdown 正文 |
 
 ### 7. HTTP + MCP 多端共享服务 (v0.3.0)
 
@@ -375,13 +378,28 @@ KMM_SERVICE_URL=http://127.0.0.1:18860 KMM_SERVICE_TOKEN_FILE=/path/to/bearer.ke
   python3 scripts/kmm_mcp_proxy.py
 ```
 
+### 8. 常用环境变量参考
+
+| 环境变量 | 说明 |
+|----------|------|
+| `KMM_TAXONOMY_FILE` / `KMM_CATEGORIES` | 封闭式分类白名单配置 |
+| `KMM_ALLOWED_REMOTE_PREFIXES` / `KMM_SYNC_REMOTE` | 云盘同步白名单前缀与默认目标 |
+| `KMM_VIDEO_PROXY` / `KMM_CN_VIDEO_PROXY` | 海外视频（YouTube/TikTok）与国内视频（B站/抖音/快手，默认直连）分流代理 |
+| `KMM_REDDIT_PROXY` | Reddit 专用代理（未设置时部分路径可复用 `KMM_VIDEO_PROXY`） |
+| `ANYSEARCH_API_KEY` | 启用 AnySearch 垂直检索与无 Cookie 网页/Reddit 实时提取 |
+| `KMM_ZHIHU_COOKIE_FILE` / `KMM_KUAISHOU_COOKIES_FILE` / `KMM_DOUYIN_COOKIES_FILE` / `KMM_TIKTOK_COOKIES_FILE` / `KMM_BILIBILI_COOKIES_FILE` / `KMM_YOUTUBE_COOKIES_FILE` / `KMM_REDDIT_COOKIE_FILE` | 按平台可选的外部 Cookie 文件路径（仓库外存放） |
+| `REDDIT_CLIENT_ID` / `REDDIT_CLIENT_SECRET` | 可选 Reddit OAuth2 凭据（留空即可走无 Cookie 模式） |
+| `KMM_DISABLE_JINA_READER` | 设为 `1` 时禁用 `r.jina.ai` 远程回落 |
+
 ---
 
 ## 更新日志
 
 ### 2026-12-22 (v0.3.x 多渠道与知识视频增强)
 
-- **10 大网页与社媒渠道适配器**：新增 `x.py`（FxTwitter/VxTwitter + Draft.js X 长文渲染与外链解析）、`github.py`（Raw/HTML 免限流优先）、`zhihu.py`、`juejin.py`、`arxiv.py`，并将 `reddit.py`（JSON + Atom RSS）、`hackernews.py`、`wechat.py`、`csdn.py`、`xiaohongshu.py` 统一迁移至支持 `socks5h` / `NO_PROXY` / `curl_cffi` TLS 指纹模拟的共享传输层。
+- **10 大网页与社媒渠道适配器**：新增 `x.py`（FxTwitter/VxTwitter + Draft.js X 长文渲染与外链解析）、`github.py`（Raw/HTML 免限流优先）、`zhihu.py`、`juejin.py`、`arxiv.py`，并将 `reddit.py`、`hackernews.py`、`wechat.py`、`csdn.py`、`xiaohongshu.py` 统一迁移至支持 `socks5h` / `NO_PROXY` / `curl_cffi` TLS 指纹模拟的共享传输层。
+- **知乎官方 API & 抖音/快手深度适配**：`zhihu.py` 接入专栏/单回答/问题高赞回答 JSON API 及可选 `KMM_ZHIHU_COOKIE_FILE`；`video.py` 新增抖音无 Cookie `iesdouyin.com` Safari iOS H5 `_ROUTER_DATA` 无水印直链音频 ASR、快手 `visionVideoDetail` GraphQL 兜底、`curl_cffi` 流式下载及子进程 `ALL_PROXY`/`all_proxy` 代理覆盖。
+- **无 Cookie Reddit 多级采集链路**：`AnySearchClient` 新增 `extract_detail()`（并修复 `extract()` 返回纯 Markdown）；`reddit.py` 优先通过 AnySearch 无 Cookie 提取实时版块与帖子评论（内置 UI/广告清洗与标题规范化），对被删/移除帖子自动穿透回落至 Arctic Shift 直连（`proxy=""` + `/api/comments/tree`）与 PullPush（8s 超时），同时保留可选 OAuth2 与 `KMM_REDDIT_COOKIE_FILE`（`old.reddit.com` HTML）支持。
 - **反空壳拦截与 Jina Reader 兜底**：`web.py` 增加 `_is_blocked_or_js_shell` 拦截器与 `r.jina.ai` Markdown 回落（可通过 `KMM_DISABLE_JINA_READER=1` 关闭），拒绝将 JS 未启用提示或反爬验证页错误入库。
 - **五平台知识视频采集升级**：`video.py` 支持 YouTube、Bilibili、Douyin、TikTok、Kuaishou 及主流短链跳转，按平台自动分流国内直连与海外代理（`KMM_VIDEO_PROXY` / `KMM_CN_VIDEO_PROXY`），自动探测 `--js-runtimes node` 与可选平台 Cookie 环境变量（`KMM_*_COOKIES_FILE`），并通过 `ffmpeg` PCM 重采样旁路解决部分 `PyAV` 版本下 `faster-whisper` 解码兼容性问题及优先 `local_files_only=True` 离线加载。
 

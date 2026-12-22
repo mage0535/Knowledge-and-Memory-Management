@@ -11,6 +11,7 @@ KMM v0.3.0 知识采集与精炼管线推荐/验证的工具链版本（核查�
 | **faster-whisper** | `1.2.1` | 无字幕视频语音转录 (ASR) | CPU `int8` 推理，替代原 `openai-whisper` |
 | **trafilatura** | `2.4.0` | 网页正文与引用链 Markdown 提取 | `include_links=True, output_format="markdown"` |
 | **scrapling** | `0.5.4` | 反爬与动态页面采集 | 自适应/反检测回落引擎 |
+| **curl-cffi** | `0.7+` | TLS 指纹模拟 HTTP 与直链流式下载 | 用于多渠道适配器及抖音/快手流式媒体下载 |
 | **docling** | `2.159.1` | 复杂 PDF/Office/OCR 解析 | `parse_router` 最高优先级（含扫描件识别） |
 | **rapidocr** | `3.10.1` | 视频关键帧与图片轻量 OCR | ONNX Runtime CPU，替代重型 PaddleOCR |
 | **markitdown** | `0.1.10` | Office/HTML/文本统一转换 | 轻量通用转换与兜底 |
@@ -24,7 +25,7 @@ KMM v0.3.0 知识采集与精炼管线推荐/验证的工具链版本（核查�
 
 ```bash
 # 核心 + 扩展依赖
-pip install --upgrade yt-dlp youtube-transcript-api trafilatura markitdown[all] mcp
+pip install --upgrade yt-dlp youtube-transcript-api trafilatura markitdown[all] mcp curl-cffi
 
 # 全模态与重型解析节点（可选）
 pip install --upgrade scrapling docling rapidocr faster-whisper scenedetect pymupdf

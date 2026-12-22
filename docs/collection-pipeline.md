@@ -5,9 +5,9 @@
 本插件集成了 KMM 公开运行时中的 **50+ 采集、引用展开、精炼和分析工具**。
 
 **最新更新 (2026-12-22, v0.3.x 多渠道增强)：**
-- 扩展至 **10 个专用渠道适配器**（`x` 含 X 长文、`github` Raw/HTML、`zhihu`、`juejin`、`arxiv`、`reddit` JSON+RSS、`hackernews`、`wechat`、`csdn`、`xiaohongshu`），统一底层 HTTP 传输（支持 `socks5h`、`NO_PROXY` 与 `curl_cffi` TLS 指纹模拟）
+- 扩展至 **10 个专用渠道适配器**（`x` 含 X 长文、`github` Raw/HTML、`zhihu` 专栏/回答/问题高赞回答官方 JSON API + 可选 `KMM_ZHIHU_COOKIE_FILE`、`juejin`、`arxiv`、`reddit` 无 Cookie `AnySearchClient.extract_detail()` 实时提取并清洗 UI/广告 + 已删帖穿透回落 Arctic Shift 直连 `/api/comments/tree` 与 PullPush 8s 兜底 + 可选 OAuth2/`KMM_REDDIT_COOKIE_FILE` + `old.reddit.com` HTML、`hackernews`、`wechat`、`csdn`、`xiaohongshu`），统一底层 HTTP 传输（支持 `socks5h`、`NO_PROXY`、`KMM_REDDIT_PROXY` 与 `curl_cffi` TLS 指纹模拟）
 - `web.py` 增加反空壳/人机验证页拦截器（`_is_blocked_or_js_shell`）与 `r.jina.ai` Markdown 兜底（支持 `KMM_DISABLE_JINA_READER=1` 关闭）
-- `video.py` 支持 **YouTube / B站 / 抖音 / TikTok / 快手** 五平台与短链自动解析、国内直连 vs 海外视频代理分流（`KMM_VIDEO_PROXY` / `KMM_CN_VIDEO_PROXY`）、自动附加 `--js-runtimes node`、按平台加载可选 Cookie 文件环境变量（`KMM_*_COOKIES_FILE`）、抖音/快手 SSR 网页元信息与直链音频 `ffmpeg` 16kHz PCM 重采样转 `faster-whisper` 离线优先 ASR
+- `video.py` 支持 **YouTube / B站 / 抖音 / TikTok / 快手** 五平台与短链自动解析、国内直连 vs 海外视频代理分流（`KMM_VIDEO_PROXY` / `KMM_CN_VIDEO_PROXY`，子进程同步覆盖 `ALL_PROXY`/`all_proxy`）、自动附加 `--js-runtimes node`、按平台加载可选 Cookie 文件环境变量（`KMM_*_COOKIES_FILE`）、抖音无 Cookie H5 移动端分享页（`iesdouyin.com` + Safari iOS TLS 模拟 + `_ROUTER_DATA` 无水印 `playwm -> play` 直链）、快手 `visionVideoDetail` GraphQL 兜底、`curl_cffi` 流式媒体下载，以及直链音频 `ffmpeg` 16kHz PCM 重采样转 `faster-whisper` 离线优先 ASR
 - 新增 `pipeline.ingest_link` 一键全模态采集 → depth-1 引用链展开 → 本地/联网知识延伸 → 封闭式分类归档流水线（`KMM_SYNC_REMOTE` 支持写完即同步）
 - 新增 `taxonomy.py` + `configs/taxonomy.example.yaml` 路径与分类白名单护栏
 - 视频模块移除 4000 字符截断与死代码，新增 `youtube-transcript-api` + `faster-whisper` ASR 与代理支持，修复 `scene_detector` 临时目录生命周期并优先集成 RapidOCR

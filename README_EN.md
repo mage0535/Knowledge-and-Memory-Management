@@ -19,7 +19,7 @@
 
 ## What's New in v0.3.0
 
-- **Unified Ingestion Pipeline (`ingest_link`)**: Single entry point for web, social posts, academic papers, videos, and documents — 10 dedicated channel adapters (**X/Twitter incl. X Long Articles, GitHub, Zhihu, Juejin, arXiv, Reddit JSON/RSS, Hacker News, WeChat, CSDN, Xiaohongshu**) + `trafilatura`/`readability`/`curl_cffi`/Scrapling/`r.jina.ai` with JS-shell & CAPTCHA block detection -> 5-platform video extraction (**YouTube, Bilibili, Douyin, TikTok, Kuaishou** with short-link resolution, CN-direct vs. international proxy routing, subtitles + `faster-whisper` ASR + RapidOCR keyframes) -> depth-1 citation expansion -> local KB wikilinks & web enrichment -> closed-set taxonomy classification -> structured Obsidian Markdown output (`<Category>/<Topic>/<Topic>.md`).
+- **Unified Ingestion Pipeline (`ingest_link`)**: Single entry point for web, social posts, academic papers, videos, and documents — 10 dedicated channel adapters (**X/Twitter incl. X Long Articles, GitHub, Zhihu official JSON APIs, Juejin, arXiv, Reddit cookie-less AnySearch extraction + Arctic Shift/PullPush archive fallback & optional OAuth2/cookie, Hacker News, WeChat, CSDN, Xiaohongshu**) + `trafilatura`/`readability`/`curl_cffi`/Scrapling/`r.jina.ai` with JS-shell & CAPTCHA block detection -> 5-platform video extraction (**YouTube, Bilibili, Douyin, TikTok, Kuaishou** with short-link resolution, CN-direct vs. international proxy routing via `ALL_PROXY`/`HTTPS_PROXY`, `--js-runtimes node`, cookie-less Douyin `iesdouyin.com` Safari iOS H5 watermark-free links, Kuaishou `visionVideoDetail` GraphQL fallback, `curl_cffi` streaming media download, subtitles + `faster-whisper` offline-first ASR + RapidOCR keyframes) -> depth-1 citation expansion -> local KB wikilinks & web enrichment -> closed-set taxonomy classification -> structured Obsidian Markdown output (`<Category>/<Topic>/<Topic>.md`).
 - **Closed-Set Taxonomy & Remote Path Guardrails**: Configured via `KMM_TAXONOMY_FILE` (template in `configs/taxonomy.example.yaml`) and `KMM_ALLOWED_REMOTE_PREFIXES` to prevent directory proliferation or unauthorized cloud writes.
 - **Upgraded Extraction Stack**: `trafilatura` Markdown mode with `include_links=True`, Scrapling anti-bot fallback, full `yt-dlp` VTT timestamps + `youtube-transcript-api` + `faster-whisper` ASR fallback, `RapidOCR` + timestamp-aligned scene keyframes, and `Docling` OCR PDF routing.
 - **Shared Loopback Service & MCP v2**: `src/http_service.py` + `scripts/kmm_mcp_proxy.py` + 13 MCP tools in `src/mcp_server.py` with standard `initialize` handshake and Bearer auth.
@@ -81,7 +81,7 @@ Collection Layer (40+ tools)  →  Analysis Layer (AI)  →  Storage Layer (3-ti
 
 ### 🎬 Video Collection (5 platforms + 12 tools)
 
-Supports **YouTube** (`youtu.be`, `/shorts`), **Bilibili** (`b23.tv`), **Douyin** (`v.douyin.com`), **TikTok** (`vm/vt.tiktok.com`), and **Kuaishou** (`v.kuaishou.com`) with automatic CN-direct vs. international proxy routing (`KMM_VIDEO_PROXY`), `--js-runtimes node`, optional platform cookie env vars (`KMM_*_COOKIES_FILE`), SSR fallback, subtitles, `faster-whisper` ASR (with `ffmpeg` 16kHz PCM decode & `local_files_only` fast path), and optional RapidOCR keyframes.
+Supports **YouTube** (`youtu.be`, `/shorts`), **Bilibili** (`b23.tv`), **Douyin** (`v.douyin.com`, `iesdouyin.com` — including cookie-less H5 mobile share + Safari iOS TLS impersonation + `_ROUTER_DATA` watermark-free `playwm -> play` direct media ASR), **TikTok** (`vm/vt.tiktok.com`), and **Kuaishou** (`v.kuaishou.com` — with `visionVideoDetail` GraphQL fallback and `KMM_KUAISHOU_COOKIES_FILE`) with automatic CN-direct vs. international proxy routing (`KMM_VIDEO_PROXY` / `KMM_CN_VIDEO_PROXY`, forwarding `ALL_PROXY`/`HTTPS_PROXY`), `curl_cffi` streaming media download, `--js-runtimes node`, optional platform cookie env vars (`KMM_*_COOKIES_FILE`), SSR fallback, subtitles, `faster-whisper` ASR (with `ffmpeg` 16kHz PCM decode & `local_files_only` fast path), and optional RapidOCR keyframes.
 
 | Tool | Type | Rating | Use Case |
 |------|------|--------|----------|
@@ -112,6 +112,10 @@ Supports **YouTube** (`youtu.be`, `/shorts`), **Bilibili** (`b23.tv`), **Douyin*
 | **MinerU** | ⭐⭐⭐⭐ | Document content intelligent extraction |
 | **PaddleOCR** | ⭐⭐⭐⭐ | Baidu open-source high-accuracy OCR (70k⭐) |
 | **book_cache_manager** | ⭐⭐⭐⭐ | 710+ book index + on-demand cache + auto-refinement |
+
+### 📝 Article & Social Channels (10 adapters)
+
+X / Twitter (incl. X Long Articles) / GitHub (repo README, Blob, Issue/PR, Gist) / Zhihu (Zhuanlan articles, single answers & top question answers via official JSON APIs + `js-initialData` fallback, optional `KMM_ZHIHU_COOKIE_FILE`) / Juejin / arXiv (Atom + HTML5 sections) / WeChat Official Accounts / Reddit (cookie-less live extraction via `AnySearchClient.extract_detail()` with UI/ad cleanup, removed-post fallthrough to direct Arctic Shift `/api/comments/tree` & PullPush 8s fallback, plus optional OAuth2 / `KMM_REDDIT_COOKIE_FILE` + `old.reddit.com` HTML / `KMM_REDDIT_PROXY`) / Hacker News / CSDN / Xiaohongshu (images + OCR)
 
 ### 🔬 Knowledge Analysis (7 tools)
 
@@ -200,6 +204,33 @@ Runs automatically every Sunday. Manual trigger:
 python3 knowledge_discovery.py
 ```
 
+### HTTP + MCP Shared Service (v0.3.0)
+
+```bash
+# Start unified backend service with Bearer Token authentication
+export KMM_TAXONOMY_FILE=/path/to/taxonomy.yaml
+export KMM_ALLOWED_REMOTE_PREFIXES="onedrive:MyVault/Notes"
+export KMM_SERVICE_TOKEN_FILE=/path/to/bearer.key
+python3 src/http_service.py
+
+# Connect from sandboxed agent side via zero-dependency MCP stdio proxy
+KMM_SERVICE_URL=http://127.0.0.1:18860 KMM_SERVICE_TOKEN_FILE=/path/to/bearer.key \
+  python3 scripts/kmm_mcp_proxy.py
+```
+
+### Environment Variables Reference
+
+| Variable | Description |
+|----------|-------------|
+| `KMM_TAXONOMY_FILE` / `KMM_CATEGORIES` | Closed-set category allowlist configuration |
+| `KMM_ALLOWED_REMOTE_PREFIXES` / `KMM_SYNC_REMOTE` | Cloud sync remote prefix allowlist and default destination |
+| `KMM_VIDEO_PROXY` / `KMM_CN_VIDEO_PROXY` | Proxy routing split for international (YouTube/TikTok) vs. CN domestic (Bilibili/Douyin/Kuaishou, default direct) video platforms |
+| `KMM_REDDIT_PROXY` | Dedicated Reddit proxy (selected paths reuse `KMM_VIDEO_PROXY` when unset) |
+| `ANYSEARCH_API_KEY` | Enables AnySearch vertical search and cookie-less live Web/Reddit extraction |
+| `KMM_ZHIHU_COOKIE_FILE` / `KMM_KUAISHOU_COOKIES_FILE` / `KMM_DOUYIN_COOKIES_FILE` / `KMM_TIKTOK_COOKIES_FILE` / `KMM_BILIBILI_COOKIES_FILE` / `KMM_YOUTUBE_COOKIES_FILE` / `KMM_REDDIT_COOKIE_FILE` | Optional external per-platform cookie file paths (stored outside repository) |
+| `REDDIT_CLIENT_ID` / `REDDIT_CLIENT_SECRET` | Optional Reddit OAuth2 credentials (leave unset for cookie-less mode) |
+| `KMM_DISABLE_JINA_READER` | Set to `1` to disable remote `r.jina.ai` fallback |
+
 ---
 
 ## Cloud Sync
@@ -239,6 +270,7 @@ User search → search_notes("BYD 2026Q1 earnings")
 
 | Function | Description |
 |----------|-------------|
+| `ingest_link(url_or_path, ...)` | End-to-end ingestion, citation expansion, enrichment, taxonomy classification, and optional cloud sync |
 | `collect_web(url)` | Collect web content → knowledge base |
 | `collect_video(url)` | Collect video content (OCR+ASR) |
 | `collect_article(source, keyword)` | Collect article content |
@@ -260,9 +292,32 @@ User search → search_notes("BYD 2026Q1 earnings")
 | `sync_to_cloud(local, remote)` | Local → cloud |
 | `sync_from_cloud(remote, local)` | Cloud → local |
 
+### knowledge_augmentation
+
+| Function | Description |
+|----------|-------------|
+| `AugmentedSearch.search(query, domain)` | Local-first search with AnySearch fallback |
+| `AugmentedSearch.list_domains()` | Query all AnySearch vertical domains |
+| `AnySearchClient.extract_detail(url)` | Extract structured Web/Reddit content (`{url, title, content}`) |
+| `AnySearchClient.extract(url)` | Extract cleaned Markdown body |
+
 ---
 
 ## Changelog
+
+### v0.3.x (2026-12-22 — Multi-Channel, 5-Platform Video & Cookie-Less Reddit)
+
+- **10 Web & Social Channel Adapters**: Added `x.py` (FxTwitter/VxTwitter + Draft.js X Long Articles & outbound link resolution), `github.py` (Raw/HTML rate-limit-free priority), `zhihu.py`, `juejin.py`, and `arxiv.py`, and unified `reddit.py`, `hackernews.py`, `wechat.py`, `csdn.py`, and `xiaohongshu.py` onto a shared HTTP transport supporting `socks5h`, `NO_PROXY`, and `curl_cffi` TLS impersonation.
+- **Zhihu Official JSON APIs & Douyin/Kuaishou Deep Support**: `zhihu.py` adds JSON APIs for Zhuanlan articles, single answers, and top question answers with optional `KMM_ZHIHU_COOKIE_FILE`; `video.py` adds cookie-less Douyin `iesdouyin.com` Safari iOS H5 `_ROUTER_DATA` watermark-free audio ASR, Kuaishou `visionVideoDetail` GraphQL fallback, `curl_cffi` streaming media downloads, and subprocess `ALL_PROXY`/`all_proxy` proxy propagation.
+- **Multi-Tier Cookie-Less Reddit Pipeline**: Added `AnySearchClient.extract_detail()` (and fixed `extract()` returning clean Markdown); `reddit.py` extracts live subreddits and post comment threads cookie-lessly via AnySearch (with UI/ad cleanup and title normalization), falls through removed/deleted posts to direct Arctic Shift (`proxy=""` + `/api/comments/tree`) and PullPush (8s timeout), and retains optional OAuth2 + `KMM_REDDIT_COOKIE_FILE` (`old.reddit.com` HTML) support.
+- **Anti-Shell Detection & Jina Reader Fallback**: `web.py` adds `_is_blocked_or_js_shell` and optional `r.jina.ai` Markdown fallback (disable via `KMM_DISABLE_JINA_READER=1`).
+
+### v0.3.0 (2026-12-22)
+
+- **Full-Modality Extraction Fixes & Upgrades**: Removed dead code and 4000-char truncation in `video.py`, added `youtube-transcript-api` + `faster-whisper` ASR (`ffmpeg` 16kHz PCM decode & `local_files_only` fast path) and proxy routing; fixed `scene_detector.py` temp-dir lifecycle and timestamp alignment, prioritizing RapidOCR.
+- **Citation Expansion & Knowledge Enrichment**: Added `citation_expander.py` (parallel depth-1 high-value outbound link expansion) and `knowledge_enricher.py` (local `[[wikilinks]]` + Tavily/AnySearch enrichment); switched `web.py` to `include_links=True` Markdown mode with Scrapling fallback.
+- **Closed-Set Taxonomy & Cloud Sync Guardrails**: Added `taxonomy.py` + `configs/taxonomy.example.yaml` enforcing `<Category>/<Topic>/<Topic>.md` and `KMM_ALLOWED_REMOTE_PREFIXES` allowlisting; updated `parse_router.py` with Docling integration and failure-free caching.
+- **Unified Pipeline & Multi-Agent Service**: Added `pipeline.ingest_link`, `src/http_service.py`, and `scripts/kmm_mcp_proxy.py`, expanding `mcp_server.py` to 13 tools with full `initialize` handshake support.
 
 ### v0.1.0 (2026-06-29)
 
