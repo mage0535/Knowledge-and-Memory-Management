@@ -736,3 +736,100 @@ def test_video_keyframes_persisted_into_image_assets(monkeypatch, tmp_path: Path
     out = vid_mod.fetch_video_material("https://www.youtube.com/watch?v=v1", include_keyframes=True, keep_keyframes_dir=kf_dir)
     assert any(i.get("path") == str(frame_file) for i in out["image_assets"])
     assert any(i.get("url") == "https://i.ytimg.com/vi/v1/hqdefault.jpg" for i in out["image_assets"])
+
+
+def test_read_note_category_topic_and_mcp_missing_non_error(monkeypatch, tmp_path: Path):
+    import mcp_server
+    from knowledge_collector.note_generator import generate_note
+    from knowledge_collector.pipeline import read_note
+
+    notes_dir = tmp_path / "notes"
+    monkeypatch.setenv("KMM_NOTES_DIR", str(notes_dir))
+    monkeypatch.setenv("KMM_CATEGORIES", "专业技术,其他")
+    generate_note(
+        {"title": "Topic Lookup Check", "content": "ESP32 and RK3576 overview body text.", "source_ref": "https://x.com/test/status/1"},
+        layout="obsidian",
+        category="专业技术",
+        note_title="Topic Lookup Check",
+    )
+
+    res = read_note(category="专业技术", topic="Topic Lookup Check", verify_remote=False)
+    assert res["ok"] is True
+    assert res["exists"] is True
+    assert "Topic Lookup Check" in res["content"]
+
+    missing_call = mcp_server.handle_tool_call(
+        "kmm_read_note",
+        {"category": "专业技术", "topic": "不存在的笔记", "verify_remote": False},
+    )
+    assert missing_call.get("isError", False) is False
+    payload = json.loads(missing_call["content"][0]["text"])
+    assert payload["ok"] is False
+    assert payload["exists"] is False
+
+    denied_call = mcp_server.handle_tool_call(
+        "kmm_read_note",
+        {"note_path": "/etc/passwd", "verify_remote": False},
+    )
+    assert denied_call.get("isError") is True
+
+
+def test_x_adapter_timeout_retry_and_direct_proxy_fallback(monkeypatch):
+    import requests
+    from knowledge_collector.channels import x as x_mod
+
+    ok_payload = {
+        "tweet": {
+            "url": "https://x.com/testuser/status/999003",
+            "created_at": "2026-12-22T10:00:00Z",
+            "lang": "zh",
+            "text": "Recovered X content",
+            "author": {"name": "Tester", "screen_name": "testuser"},
+        }
+    }
+
+    calls_retry: list[tuple[str, int, Any]] = []
+
+    def flaky_retry(url: str, *, timeout: int = 20, proxy: str | None = None):
+        calls_retry.append((url, timeout, proxy))
+        if len(calls_retry) == 1:
+            raise requests.exceptions.ReadTimeout("SOCKS read timed out")
+        return ok_payload
+
+    monkeypatch.setattr(x_mod, "http_get_json", flaky_retry)
+    res1 = x_mod.XAdapter().fetch("https://x.com/testuser/status/999003")
+    assert res1.extraction_quality == "high"
+    assert [c[1:] for c in calls_retry] == [(12, None), (10, None)]
+
+    monkeypatch.setenv("HTTPS_PROXY", "socks5h://127.0.0.1:2080")
+    monkeypatch.delenv("NO_PROXY", raising=False)
+    monkeypatch.delenv("no_proxy", raising=False)
+    calls_direct: list[tuple[str, int, Any]] = []
+
+    def proxy_stalled_twice(url: str, *, timeout: int = 20, proxy: str | None = None):
+        calls_direct.append((url, timeout, proxy))
+        if proxy != "":
+            raise requests.exceptions.ReadTimeout("proxy node stalled")
+        return ok_payload
+
+    monkeypatch.setattr(x_mod, "http_get_json", proxy_stalled_twice)
+    res2 = x_mod.XAdapter().fetch("https://x.com/testuser/status/999003")
+    assert res2.extraction_quality == "high"
+    assert [c[1:] for c in calls_direct] == [(12, None), (10, None), (10, "")]
+
+
+def test_web_fetch_url_material_error_includes_attempts(monkeypatch):
+    import pytest
+    from knowledge_collector import web as web_mod
+
+    monkeypatch.setattr(web_mod, "_extract_via_channel_adapter", lambda url: {"ok": False, "error": "adapter failed"})
+
+    def boom_html(url: str, *, headers=None, timeout: int = 20):
+        raise RuntimeError("connect timeout")
+
+    monkeypatch.setattr(web_mod, "_fetch_html", boom_html)
+    with pytest.raises(RuntimeError) as exc_info:
+        web_mod.fetch_url_material("https://example.org/test", strategy="simple_page", budget_seconds=5)
+    msg = str(exc_info.value)
+    assert "connect timeout" in msg
+    assert "attempts=" in msg

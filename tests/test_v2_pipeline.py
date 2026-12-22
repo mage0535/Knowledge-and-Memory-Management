@@ -254,7 +254,7 @@ def test_http_service_auth_and_mcp_initialize(monkeypatch):
             headers={"Authorization": "Bearer secret-token-123", "Content-Type": "application/json"},
         )
         init_resp = json.loads(urlopen(mcp_req, timeout=5).read().decode("utf-8"))
-        assert init_resp["result"]["serverInfo"]["version"] == "0.5.1"
+        assert init_resp["result"]["serverInfo"]["version"] == "0.5.2"
     finally:
         server.shutdown()
         server.server_close()

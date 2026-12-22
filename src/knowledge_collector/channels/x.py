@@ -2,12 +2,47 @@
 
 from __future__ import annotations
 
+import inspect
 import re
 from typing import Any
 from urllib.parse import urlparse
 
+import requests
+
 from . import ChannelAdapter, ChannelContent, fail_content, register_adapter
-from ._http import extract_markdown_links, http_get_json
+from ._http import _has_env_proxy, extract_markdown_links, http_get_json
+
+_RETRYABLE_NET_ERRORS = (
+    requests.exceptions.Timeout,
+    requests.exceptions.ProxyError,
+    requests.exceptions.ConnectionError,
+    TimeoutError,
+    ConnectionError,
+)
+
+
+def _call_get_json(url: str, *, timeout: int, proxy: str | None = None) -> Any:
+    if proxy is None:
+        return http_get_json(url, timeout=timeout)
+    try:
+        params = inspect.signature(http_get_json).parameters
+        accepts_proxy = "proxy" in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+    except (TypeError, ValueError):
+        accepts_proxy = False
+    return http_get_json(url, timeout=timeout, proxy=proxy) if accepts_proxy else http_get_json(url, timeout=timeout)
+
+
+def _fetch_x_json(url: str, *, primary_timeout: int = 12, retry_timeout: int = 10) -> Any:
+    """Fetch X API JSON with one proxy-socket retry and a direct fallback when env proxy stalls."""
+    try:
+        return _call_get_json(url, timeout=primary_timeout)
+    except _RETRYABLE_NET_ERRORS:
+        try:
+            return _call_get_json(url, timeout=retry_timeout)
+        except _RETRYABLE_NET_ERRORS:
+            if _has_env_proxy(url):
+                return _call_get_json(url, timeout=retry_timeout, proxy="")
+            raise
 
 STATUS_URL_RE = re.compile(r"(?:https?://)?(?:www\.|mobile\.)?(?:x|twitter|fxtwitter|vxtwitter)\.com/(?:([A-Za-z0-9_]{1,30})/)?status/(\d+)", re.IGNORECASE)
 X_HOSTS = {"x.com", "www.x.com", "twitter.com", "www.twitter.com", "mobile.twitter.com", "fxtwitter.com", "www.fxtwitter.com", "vxtwitter.com", "www.vxtwitter.com"}
@@ -33,7 +68,7 @@ class XAdapter(ChannelAdapter):
 
     def _fetch_fxtwitter(self, screen_name: str, tweet_id: str, errors: list[str]) -> ChannelContent | None:
         try:
-            data = http_get_json(f"https://api.fxtwitter.com/{screen_name}/status/{tweet_id}", timeout=20)
+            data = _fetch_x_json(f"https://api.fxtwitter.com/{screen_name}/status/{tweet_id}")
         except Exception as exc:
             errors.append(f"fxtwitter: {exc}")
             return None
@@ -99,7 +134,7 @@ class XAdapter(ChannelAdapter):
 
     def _fetch_vxtwitter(self, screen_name: str, tweet_id: str, errors: list[str]) -> ChannelContent | None:
         try:
-            data = http_get_json(f"https://api.vxtwitter.com/{screen_name}/status/{tweet_id}", timeout=20)
+            data = _fetch_x_json(f"https://api.vxtwitter.com/{screen_name}/status/{tweet_id}")
         except Exception as exc:
             errors.append(f"vxtwitter: {exc}")
             return None

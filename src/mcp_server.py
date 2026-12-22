@@ -23,7 +23,7 @@ from knowledge_collector.query_rewrite import preprocess_query
 from knowledge_collector.taxonomy import load_taxonomy
 from notes_rag import create_note, search_notes, sync_notes_to_cloud
 
-SERVER_INFO, SUPPORTED_PROTOCOL_VERSION = {"name": "kmm-mcp", "version": "0.5.1"}, "2024-11-05"
+SERVER_INFO, SUPPORTED_PROTOCOL_VERSION = {"name": "kmm-mcp", "version": "0.5.2"}, "2024-11-05"
 
 
 def _schema(desc: str, props: dict[str, Any] | None = None, req: list[str] | None = None) -> dict[str, Any]:
@@ -111,6 +111,20 @@ def _handle_search(args: dict[str, Any]) -> dict[str, Any]:
     return {"query": q, "results": search_notes(q["original"], domains=args.get("domains"))[:10]}
 
 
+def _handle_read_note(args: dict[str, Any]) -> dict[str, Any]:
+    try:
+        return read_note(
+            args.get("note_path"),
+            category=args.get("category"),
+            topic=args.get("topic"),
+            max_chars=int(args["max_chars"]) if args.get("max_chars") is not None else 4000,
+            verify_remote=bool(args.get("verify_remote", True)),
+            remote=args.get("remote"),
+        )
+    except FileNotFoundError as exc:
+        return {"ok": False, "exists": False, "error": str(exc)}
+
+
 _DISPATCH = {
     "kmm_ingest_link": lambda a: ingest_link(
         a["url_or_path"], category=a.get("category"), topic=a.get("topic"), tags=a.get("tags"),
@@ -134,14 +148,7 @@ _DISPATCH = {
     "kmm_health": _handle_health,
     "kmm_list_drives": lambda _a: {"drives": list_cloud_drives()},
     "kmm_sync_notes": lambda a: sync_notes_to_cloud(remote=a.get("remote")),
-    "kmm_read_note": lambda a: read_note(
-        a.get("note_path"),
-        category=a.get("category"),
-        topic=a.get("topic"),
-        max_chars=int(a["max_chars"]) if a.get("max_chars") is not None else 4000,
-        verify_remote=bool(a.get("verify_remote", True)),
-        remote=a.get("remote"),
-    ),
+    "kmm_read_note": _handle_read_note,
 }
 
 

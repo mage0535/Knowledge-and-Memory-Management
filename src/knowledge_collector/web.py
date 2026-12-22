@@ -98,7 +98,7 @@ def _finalize(url: str, strategy: str, ext: dict[str, Any], attempts: list[dict[
 
 def fetch_url_material(url: str, strategy: str = "auto", *, budget_seconds: float | None = None) -> dict[str, Any]:
     validate_public_url(url, check_dns=False)
-    deadline = time.monotonic() + max(5.0, float(budget_seconds if budget_seconds is not None else os.environ.get("KMM_WEB_BUDGET_SECONDS", "45")))
+    deadline = time.monotonic() + max(5.0, float(budget_seconds if budget_seconds is not None else os.environ.get("KMM_WEB_BUDGET_SECONDS", "60")))
     attempts, seq = [], WebCollector.STRATEGY.get(strategy, WebCollector.STRATEGY["auto"])
 
     if "channel_adapter" in seq:
@@ -134,7 +134,7 @@ def fetch_url_material(url: str, strategy: str = "auto", *, budget_seconds: floa
     if not html:
         if (hit := _try_fallbacks(http_err)) is not None:
             return hit
-        raise RuntimeError(http_err or f"failed to fetch {url}; attempts={attempts}")
+        raise RuntimeError(f"{http_err}; attempts={attempts}" if http_err else f"failed to fetch {url}; attempts={attempts}")
 
     links = _extract_outbound_links(html, url)
     for eng, fn in (("trafilatura", _extract_via_trafilatura), ("readability", _extract_via_readability)):

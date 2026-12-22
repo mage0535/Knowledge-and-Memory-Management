@@ -22,7 +22,7 @@ from .knowledge_enricher import enrich_knowledge
 from .llm_analyzer import LlmKnowledgeAnalyzer
 from .media_assets import analyze_diagrams_vlm, download_article_images, finalize_assets_dir, rewrite_markdown_image_urls
 from .note_generator import NoteGenerator, render_obsidian_note, resolve_obsidian_target
-from .taxonomy import load_taxonomy, sanitize_topic_name, validate_remote_target
+from .taxonomy import load_taxonomy, resolve_obsidian_note_path, sanitize_topic_name, validate_remote_target
 from .video import detect_platform, fetch_video_material
 from .web import fetch_url_material
 
@@ -439,6 +439,7 @@ def read_note(
 
     return {
         "ok": True,
+        "exists": True,
         "note_path": str(resolved),
         "relative_path": relative_path,
         "size_bytes": resolved.stat().st_size,
