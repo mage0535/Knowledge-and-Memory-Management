@@ -136,40 +136,53 @@ def _effective_proxy(url: str, proxy: str | None) -> tuple[bool, str]:
     return False, ""
 
 
-def http_get(
+def _resolve_imp_profile(impersonate: bool | str) -> str | None:
+    if not impersonate:
+        return None
+    if isinstance(impersonate, str):
+        cleaned = impersonate.strip()
+        if cleaned and cleaned.lower() not in {"true", "1", "yes"}:
+            return cleaned
+    return "chrome"
+
+
+def _send_http(
+    method: str,
     url: str,
     *,
-    headers: dict[str, str] | None = None,
+    headers: dict[str, str],
     timeout: int = 20,
     allow_redirects: bool = True,
-    impersonate: bool = False,
+    impersonate: bool | str = False,
     cookies_file: str | None = None,
     proxy: str | None = None,
+    json_body: dict[str, Any] | None = None,
 ) -> tuple[int, str, str]:
-    """Fetch URL and return (status_code, final_url, decoded_text)."""
-    merged_headers = dict(DEFAULT_HEADERS)
-    if headers:
-        merged_headers.update(headers)
+    """Execute HTTP request via curl_cffi (when impersonating) or requests.Session."""
     cookies = load_cookies_dict(cookies_file)
     force_direct, resolved_proxy = _effective_proxy(url, proxy)
+    imp_profile = _resolve_imp_profile(impersonate)
 
-    if impersonate:
+    if imp_profile:
         try:
             from curl_cffi import requests as cffi_requests  # type: ignore
 
             kwargs: dict[str, Any] = {
-                "headers": merged_headers,
+                "headers": headers,
                 "timeout": timeout,
                 "allow_redirects": allow_redirects,
-                "impersonate": "chrome",
+                "impersonate": imp_profile,
             }
+            if json_body is not None:
+                kwargs["json"] = json_body
             if cookies:
                 kwargs["cookies"] = cookies
             if force_direct:
                 kwargs["proxies"] = {"http": "", "https": ""}
             elif resolved_proxy:
                 kwargs["proxies"] = {"http": resolved_proxy, "https": resolved_proxy}
-            resp = cffi_requests.get(url, **kwargs)
+            cffi_fn = getattr(cffi_requests, method.lower())
+            resp = cffi_fn(url, **kwargs)
             resp.raise_for_status()
             text = decode_response_text(resp.content, getattr(resp, "encoding", None), "utf-8")
             return int(resp.status_code), str(getattr(resp, "url", url) or url), text
@@ -185,14 +198,16 @@ def http_get(
             proxies = {"http": resolved_proxy, "https": resolved_proxy}
         else:
             proxies = None
-        resp = session.get(
-            url,
-            headers=merged_headers,
-            timeout=timeout,
-            allow_redirects=allow_redirects,
-            cookies=cookies or None,
-            proxies=proxies,
-        )
+        req_kwargs: dict[str, Any] = {
+            "headers": headers,
+            "timeout": timeout,
+            "allow_redirects": allow_redirects,
+            "cookies": cookies or None,
+            "proxies": proxies,
+        }
+        if json_body is not None:
+            req_kwargs["json"] = json_body
+        resp = session.request(method.upper(), url, **req_kwargs)
         resp.raise_for_status()
         text = decode_response_text(
             resp.content,
@@ -204,12 +219,38 @@ def http_get(
         session.close()
 
 
+def http_get(
+    url: str,
+    *,
+    headers: dict[str, str] | None = None,
+    timeout: int = 20,
+    allow_redirects: bool = True,
+    impersonate: bool | str = False,
+    cookies_file: str | None = None,
+    proxy: str | None = None,
+) -> tuple[int, str, str]:
+    """Fetch URL and return (status_code, final_url, decoded_text)."""
+    merged_headers = dict(DEFAULT_HEADERS)
+    if headers:
+        merged_headers.update(headers)
+    return _send_http(
+        "GET",
+        url,
+        headers=merged_headers,
+        timeout=timeout,
+        allow_redirects=allow_redirects,
+        impersonate=impersonate,
+        cookies_file=cookies_file,
+        proxy=proxy,
+    )
+
+
 def http_get_json(
     url: str,
     *,
     headers: dict[str, str] | None = None,
     timeout: int = 20,
-    impersonate: bool = False,
+    impersonate: bool | str = False,
     cookies_file: str | None = None,
     proxy: str | None = None,
 ) -> Any:
@@ -234,6 +275,8 @@ def http_post_json(
     json_body: dict[str, Any],
     headers: dict[str, str] | None = None,
     timeout: int = 20,
+    impersonate: bool | str = False,
+    cookies_file: str | None = None,
     proxy: str | None = None,
 ) -> Any:
     """POST JSON payload and return decoded JSON."""
@@ -241,26 +284,17 @@ def http_post_json(
     req_headers["Content-Type"] = "application/json"
     if headers:
         req_headers.update(headers)
-    force_direct, resolved_proxy = _effective_proxy(url, proxy)
-    session = requests.Session()
-    try:
-        if force_direct:
-            session.trust_env = False
-            proxies = None
-        elif resolved_proxy:
-            proxies = {"http": resolved_proxy, "https": resolved_proxy}
-        else:
-            proxies = None
-        resp = session.post(url, json=json_body, headers=req_headers, timeout=timeout, proxies=proxies)
-        resp.raise_for_status()
-        text = decode_response_text(
-            resp.content,
-            getattr(resp, "encoding", None),
-            getattr(resp, "apparent_encoding", None),
-        )
-        return json.loads(text)
-    finally:
-        session.close()
+    _code, _final_url, text = _send_http(
+        "POST",
+        url,
+        headers=req_headers,
+        timeout=timeout,
+        impersonate=impersonate,
+        cookies_file=cookies_file,
+        proxy=proxy,
+        json_body=json_body,
+    )
+    return json.loads(text)
 
 
 def extract_markdown_links(markdown_text: str, limit: int = 30) -> list[dict[str, str]]:

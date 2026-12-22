@@ -38,6 +38,10 @@ class ZhihuAdapter(ChannelAdapter):
 
     def fetch(self, url_or_id: str) -> ChannelContent:
         cookie_file = (os.environ.get("KMM_ZHIHU_COOKIE_FILE") or "").strip() or None
+        api_result = _fetch_zhihu_api(url_or_id, cookie_file)
+        if api_result is not None:
+            return api_result
+
         try:
             _code, final_url, html = http_get(
                 url_or_id,
@@ -112,18 +116,188 @@ class ZhihuAdapter(ChannelAdapter):
                 metadata={"error": "zhihu_verification_required_or_empty", "blocked": True},
             )
 
-        full_text = f"# {title}\n\nAuthor: {author}\nSource: {final_url}\n\n{text_body}".strip()
-        return ChannelContent(
-            source_platform="zhihu",
-            source_url=final_url,
-            title=title[:180],
+        return _build_zhihu_result(
+            title=title,
             author=author,
             published_at=published_at,
-            language="zh",
-            content_blocks=[{"type": "text", "text": full_text, "order": 0, "source_ref": final_url}],
-            extraction_quality="high",
-            metadata={"outbound_links": outbound[:30]},
+            final_url=final_url,
+            text_body=text_body,
+            outbound=outbound,
         )
+
+
+def _build_zhihu_result(
+    *,
+    title: str,
+    author: str,
+    published_at: str,
+    final_url: str,
+    text_body: str,
+    outbound: list[dict[str, str]],
+    extra_meta: dict[str, Any] | None = None,
+) -> ChannelContent:
+    full_text = f"# {title}\n\nAuthor: {author}\nSource: {final_url}\n\n{text_body}".strip()
+    meta: dict[str, Any] = {"outbound_links": outbound[:30]}
+    if extra_meta:
+        meta.update(extra_meta)
+    return ChannelContent(
+        source_platform="zhihu",
+        source_url=final_url,
+        title=title[:180],
+        author=author,
+        published_at=published_at,
+        language="zh",
+        content_blocks=[{"type": "text", "text": full_text, "order": 0, "source_ref": final_url}],
+        extraction_quality="high",
+        metadata=meta,
+    )
+
+
+def _render_zhihu_html_body(body_html: str) -> tuple[str, list[dict[str, str]]]:
+    soup = BeautifulSoup(body_html, "html.parser")
+    return _html_to_clean_text(soup), _collect_links(soup)
+
+
+def _merge_links(links: list[dict[str, str]], extra: list[dict[str, str]]) -> None:
+    seen = {item["url"] for item in links}
+    for item in extra:
+        if item["url"] not in seen:
+            seen.add(item["url"])
+            links.append(item)
+
+
+def _fetch_zhihu_api(url_or_id: str, cookie_file: str | None) -> ChannelContent | None:
+    """Fetch Zhihu zhuanlan article, answer, or question answers via authenticated JSON API."""
+    clean_url = (url_or_id or "").strip()
+    headers = {
+        "Accept": "application/json, text/plain, */*",
+        "Referer": clean_url or "https://www.zhihu.com/",
+    }
+
+    p_match = re.search(r"zhuanlan\.zhihu\.com/p/(\d+)", clean_url)
+    if p_match:
+        article_id = p_match.group(1)
+        try:
+            _code, _final, raw = http_get(
+                f"https://zhuanlan.zhihu.com/api/articles/{article_id}",
+                timeout=18,
+                impersonate="chrome",
+                cookies_file=cookie_file,
+                headers=headers,
+            )
+            payload = json.loads(raw)
+        except Exception:
+            return None
+        if isinstance(payload, dict) and payload.get("content") and not payload.get("error"):
+            text_body, outbound = _render_zhihu_html_body(str(payload["content"]))
+            if text_body:
+                author = str(((payload.get("author") or {}).get("name")) or "").strip()
+                title = str(payload.get("title") or "Zhihu Article").strip()
+                published = str(payload.get("created") or payload.get("updated") or "")
+                return _build_zhihu_result(
+                    title=title,
+                    author=author,
+                    published_at=published,
+                    final_url=clean_url,
+                    text_body=text_body,
+                    outbound=outbound,
+                    extra_meta={"via": "zhihu-zhuanlan-api"},
+                )
+        return None
+
+    ans_match = re.search(r"zhihu\.com/(?:question/\d+/)?answer/(\d+)", clean_url)
+    if ans_match:
+        ans_id = ans_match.group(1)
+        api_url = (
+            f"https://www.zhihu.com/api/v4/answers/{ans_id}"
+            "?include=content,author,voteup_count,created_time,question.title,question.detail"
+        )
+        try:
+            _code, _final, raw = http_get(
+                api_url,
+                timeout=18,
+                impersonate="chrome",
+                cookies_file=cookie_file,
+                headers=headers,
+            )
+            payload = json.loads(raw)
+        except Exception:
+            return None
+        if isinstance(payload, dict) and payload.get("content") and not payload.get("error"):
+            text_body, outbound = _render_zhihu_html_body(str(payload["content"]))
+            if text_body:
+                q_title = str(((payload.get("question") or {}).get("title")) or "").strip()
+                title = q_title or "Zhihu Answer"
+                author = str(((payload.get("author") or {}).get("name")) or "").strip()
+                published = str(payload.get("created_time") or "")
+                return _build_zhihu_result(
+                    title=title,
+                    author=author,
+                    published_at=published,
+                    final_url=clean_url,
+                    text_body=text_body,
+                    outbound=outbound,
+                    extra_meta={"via": "zhihu-answer-api"},
+                )
+        return None
+
+    q_match = re.search(r"zhihu\.com/question/(\d+)", clean_url)
+    if q_match:
+        qid = q_match.group(1)
+        api_url = (
+            f"https://www.zhihu.com/api/v4/questions/{qid}/answers"
+            "?include=data[*].content,author,voteup_count,created_time,question.title,question.detail"
+            "&limit=5&sort_by=default"
+        )
+        try:
+            _code, _final, raw = http_get(
+                api_url,
+                timeout=18,
+                impersonate="chrome",
+                cookies_file=cookie_file,
+                headers=headers,
+            )
+            payload = json.loads(raw)
+        except Exception:
+            return None
+        items = payload.get("data") if isinstance(payload, dict) else None
+        if isinstance(items, list) and items and not payload.get("error"):
+            q_obj = (items[0].get("question") or {}) if isinstance(items[0], dict) else {}
+            title = str(q_obj.get("title") or f"Zhihu Question {qid}").strip()
+            sections: list[str] = []
+            outbound: list[dict[str, str]] = []
+            top_author = ""
+            published = ""
+            q_detail = str(q_obj.get("detail") or "").strip()
+            if q_detail:
+                q_text, q_links = _render_zhihu_html_body(q_detail)
+                if q_text:
+                    sections.append(f"## 问题背景\n\n{q_text}")
+                    _merge_links(outbound, q_links)
+            for idx, item in enumerate(items[:5], 1):
+                if not isinstance(item, dict) or not item.get("content"):
+                    continue
+                ans_text, ans_links = _render_zhihu_html_body(str(item["content"]))
+                if not ans_text:
+                    continue
+                _merge_links(outbound, ans_links)
+                ans_author = str(((item.get("author") or {}).get("name")) or "匿名用户").strip()
+                votes = int(item.get("voteup_count") or 0)
+                if not top_author:
+                    top_author = ans_author
+                    published = str(item.get("created_time") or "")
+                sections.append(f"## 回答 {idx}（{ans_author}，赞同 {votes}）\n\n{ans_text}")
+            if sections:
+                return _build_zhihu_result(
+                    title=title,
+                    author=top_author,
+                    published_at=published,
+                    final_url=clean_url,
+                    text_body="\n\n".join(sections),
+                    outbound=outbound,
+                    extra_meta={"via": "zhihu-question-api", "answer_count": len(sections)},
+                )
+    return None
 
 
 def _extract_from_initial_data(soup: BeautifulSoup) -> tuple[str, str, str, str] | None:

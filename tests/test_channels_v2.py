@@ -401,3 +401,178 @@ def test_video_platform_detection_proxy_routing_and_ssr(monkeypatch, tmp_path: P
     monkeypatch.setattr(vid_mod, "extract_subtitles", lambda url, languages=None, proxy=None: [])
     with pytest.raises(RuntimeError, match="youtube_bot_check"):
         pipe_mod.ingest_link("https://www.youtube.com/watch?v=bad1", dry_run=True)
+
+
+def test_new_channel_and_video_fallbacks(monkeypatch):
+    from knowledge_collector import video as vid_mod
+    from knowledge_collector.channels import reddit as reddit_mod
+    from knowledge_collector.channels import zhihu as zhihu_mod
+
+    # 1. Zhihu JSON API (zhuanlan & question)
+    zh = zhihu_mod.ZhihuAdapter()
+    monkeypatch.setattr(
+        zhihu_mod,
+        "http_get",
+        lambda url, **kw: (
+            200,
+            url,
+            json.dumps({
+                "title": "Zhuanlan API Article",
+                "author": {"name": "专栏作者"},
+                "created": 1700000000,
+                "content": '<p>内容正文 <a href="https://example.org/ref">Ref</a></p>',
+            }),
+        )
+        if "zhuanlan.zhihu.com/api/articles/680528557" in url
+        else (
+            200,
+            url,
+            json.dumps({
+                "data": [
+                    {
+                        "question": {"title": "如何评价新方案？", "detail": ""},
+                        "author": {"name": "回答者甲"},
+                        "voteup_count": 42,
+                        "created_time": 1700000100,
+                        "content": "<p>回答正文内容</p>",
+                    }
+                ]
+            }),
+        ),
+    )
+    zh_art = zh.fetch("https://zhuanlan.zhihu.com/p/680528557")
+    assert zh_art.extraction_quality == "high"
+    assert zh_art.metadata["via"] == "zhihu-zhuanlan-api"
+    assert zh_art.metadata["outbound_links"][0]["url"] == "https://example.org/ref"
+
+    zh_q = zh.fetch("https://www.zhihu.com/question/2118691188056384048")
+    assert zh_q.extraction_quality == "high"
+    assert zh_q.title == "如何评价新方案？"
+    assert zh_q.metadata["via"] == "zhihu-question-api"
+
+    # 2. Reddit Arctic Shift fallback (post & subreddit) + proxy="" override
+    rd = reddit_mod.RedditAdapter()
+    arctic_proxies = []
+
+    def fake_arctic_get(url, **kw):
+        if "arctic-shift.photon-reddit.com/api/posts/ids" in url:
+            arctic_proxies.append(kw.get("proxy"))
+            return (
+                200,
+                url,
+                json.dumps({
+                    "data": [{
+                        "title": "LocalLLM Quantization Notes",
+                        "author": "researcher1",
+                        "subreddit": "LocalLLaMA",
+                        "selftext": "Benchmark notes with [repo](https://github.com/example/bench).",
+                        "url": "https://www.reddit.com/r/LocalLLaMA/comments/1yn9an0/",
+                        "score": 88,
+                        "num_comments": 5,
+                        "created_utc": 1700000000,
+                    }]
+                }),
+            )
+        if "arctic-shift.photon-reddit.com/api/comments/search" in url:
+            arctic_proxies.append(kw.get("proxy"))
+            return (
+                200,
+                url,
+                json.dumps({
+                    "data": [
+                        {"author": "commenter1", "body": "Confirmed Q4_K_M works well.", "score": 12, "stickied": False},
+                    ]
+                }),
+            )
+        if "arctic-shift.photon-reddit.com/api/posts/search" in url:
+            arctic_proxies.append(kw.get("proxy"))
+            return (
+                200,
+                url,
+                json.dumps({
+                    "data": [
+                        {"title": "Python 3.14 JIT Notes", "author": "pydev", "score": 50, "permalink": "/r/Python/comments/abc/test/", "url": "https://docs.python.org/"},
+                    ]
+                }),
+            )
+        raise RuntimeError("403 Blocked")
+
+    monkeypatch.setattr(reddit_mod, "http_get", fake_arctic_get)
+    rd_thread = rd.fetch("https://www.reddit.com/r/LocalLLaMA/comments/1yn9an0/test/")
+    assert rd_thread.extraction_quality == "high"
+    assert rd_thread.metadata["via"] == "arctic-shift"
+    assert rd_thread.metadata["comment_count"] == 1
+    assert rd_thread.metadata["outbound_links"][0]["url"] == "https://github.com/example/bench"
+    assert arctic_proxies == ["", ""]
+
+    rd_sub = rd.fetch("https://www.reddit.com/r/Python/top/")
+    assert rd_sub.extraction_quality == "medium"
+    assert rd_sub.metadata["via"] == "arctic-shift-subreddit"
+    assert "Python 3.14 JIT Notes" in rd_sub.content_blocks[0]["text"]
+
+    # Subprocess proxy env must overwrite ALL_PROXY/all_proxy alongside HTTP/HTTPS
+    monkeypatch.setenv("ALL_PROXY", "socks5h://127.0.0.1:2080")
+    monkeypatch.setenv("all_proxy", "socks5h://127.0.0.1:2080")
+    yt_env = vid_mod._subprocess_env_for_platform("youtube", "socks5h://127.0.0.1:21080")
+    assert yt_env["ALL_PROXY"] == "socks5h://127.0.0.1:21080"
+    assert yt_env["all_proxy"] == "socks5h://127.0.0.1:21080"
+    assert yt_env["HTTPS_PROXY"] == "socks5h://127.0.0.1:21080"
+
+    # 3. Douyin Mobile Share (iesdouyin.com _ROUTER_DATA)
+    router_data = json.dumps({
+        "loaderData": {
+            "video_(id)/page": {
+                "videoInfoRes": {
+                    "item_list": [{
+                        "desc": "抖音知识科普测试视频",
+                        "author": {"nickname": "科普作者"},
+                        "video": {
+                            "duration": 42500,
+                            "play_addr": {"url_list": ["https://aweme.snssdk.com/aweme/v1/playwm/?video_id=abc"]},
+                        },
+                    }]
+                }
+            }
+        }
+    })
+    monkeypatch.setattr(
+        vid_mod,
+        "http_get",
+        lambda url, **kw: (200, url, f"<html><script>window._ROUTER_DATA = {router_data}</script></html>"),
+    )
+    dy_meta = vid_mod._extract_douyin_mobile_share("https://www.douyin.com/video/7446316954668813583", resolved_proxy="")
+    assert dy_meta is not None
+    assert dy_meta["_metadata_ok"] is True
+    assert dy_meta["title"] == "抖音知识科普测试视频"
+    assert dy_meta["uploader"] == "科普作者"
+    assert dy_meta["duration"] == 42.5
+    assert "playwm" not in dy_meta["_direct_media_url"]
+
+    # 4. Kuaishou GraphQL fallback when Apollo SSR lacks video data
+    ck_file = "/tmp/kmm-test-ks-cookie.json"
+    monkeypatch.setattr(vid_mod, "_resolve_cookies_file", lambda platform, explicit=None: ck_file if platform == "kuaishou" else "")
+    monkeypatch.setattr(vid_mod, "http_get", lambda *a, **kw: (200, a[0], "<html><body>Verification shell</body></html>"))
+    monkeypatch.setattr(
+        vid_mod,
+        "http_post_json",
+        lambda url, **kw: {
+            "data": {
+                "visionVideoDetail": {
+                    "status": 1,
+                    "author": {"id": "u1", "name": "快手讲堂"},
+                    "photo": {
+                        "id": "3x9n9td8cgjbr2e",
+                        "duration": 120000,
+                        "caption": "快手 GraphQL 视频提取实测",
+                        "photoUrl": "https://cdn.example.com/ks_gql.mp4",
+                    },
+                }
+            }
+        },
+    )
+    ks_gql = vid_mod._extract_cn_short_video_ssr("https://www.kuaishou.com/short-video/3x9n9td8cgjbr2e", platform="kuaishou")
+    assert ks_gql is not None
+    assert ks_gql["_metadata_ok"] is True
+    assert ks_gql["uploader"] == "快手讲堂"
+    assert ks_gql["_direct_media_url"] == "https://cdn.example.com/ks_gql.mp4"
+    assert ks_gql["duration"] == 120.0

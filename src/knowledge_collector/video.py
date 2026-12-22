@@ -26,8 +26,13 @@ from bs4 import BeautifulSoup
 import requests
 
 from runtime_support import CollectionResult
-from .channels._http import DEFAULT_HEADERS, http_get
+from .channels._http import DEFAULT_HEADERS, http_get, http_post_json
 from .note_generator import generate_note
+
+IOS_SAFARI_UA = (
+    "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) "
+    "AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1"
+)
 
 
 SUPPORTED_PLATFORMS: dict[str, dict[str, Any]] = {
@@ -117,7 +122,7 @@ def _subprocess_env_for_platform(platform: str, resolved_proxy: str) -> dict[str
         for k in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"):
             env.pop(k, None)
     elif resolved_proxy:
-        for k in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"):
+        for k in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"):
             env[k] = resolved_proxy
     return env
 
@@ -230,11 +235,11 @@ def resolve_short_url(url: str, *, platform: str | None = None, proxy: str | Non
 
 
 def _extract_id_from_url(url: str) -> str:
-    match = re.search(r"[?&]v=([^&]+)", url)
+    match = re.search(r"[?&](?:v|photoId)=([^&]+)", url)
     if match:
         return match.group(1)
     for pat in (
-        r"/(?:shorts|live|video|short-video)/([A-Za-z0-9_-]+)",
+        r"/(?:shorts|live|video|short-video|fw/photo|note)/([A-Za-z0-9_-]+)",
         r"/(BV[A-Za-z0-9]+)",
         r"youtu\.be/([A-Za-z0-9_-]+)",
     ):
@@ -261,6 +266,137 @@ def _fetch_youtube_oembed(url: str, resolved_proxy: str) -> dict[str, Any] | Non
     return None
 
 
+def _ms_to_seconds(raw_val: Any, *, threshold: float = 0.0) -> float | None:
+    if raw_val in (None, ""):
+        return None
+    try:
+        val = float(raw_val)
+    except (TypeError, ValueError):
+        return None
+    return round(val / 1000.0 if val > threshold else val, 2)
+
+
+def _parse_douyin_payload(rdata: Any) -> tuple[str, str, str, float | None] | None:
+    found = _find_first_dict_with_keys(rdata, ("desc", "video"))
+    if not found:
+        return None
+    title = str(found.get("desc") or "").strip()
+    author = str(((found.get("author") or {}).get("nickname")) or "").strip()
+    direct_media_url = ""
+    play_urls = (((found.get("video") or {}).get("play_addr") or {}).get("url_list")) or []
+    if play_urls:
+        direct_media_url = str(play_urls[0]).replace("playwm", "play")
+    duration = _ms_to_seconds((found.get("video") or {}).get("duration"))
+    return title, author, direct_media_url, duration
+
+
+def _extract_douyin_mobile_share(url: str, *, resolved_proxy: str) -> dict[str, Any] | None:
+    """Fetch Douyin H5 mobile share page without cookies via Safari iOS impersonation."""
+    vid = _extract_id_from_url(url)
+    if not vid or not vid.isdigit():
+        return None
+    share_url = f"https://www.iesdouyin.com/share/video/{vid}/"
+    try:
+        _code, final_url, html = http_get(
+            share_url,
+            timeout=15,
+            impersonate="safari_ios",
+            cookies_file=None,
+            proxy=resolved_proxy,
+            headers={"User-Agent": IOS_SAFARI_UA, "Referer": "https://www.iesdouyin.com/"},
+        )
+    except Exception:
+        return None
+
+    for pat, unescape in (
+        (r"window\._ROUTER_DATA\s*=\s*(\{.*?\})\s*</script>", False),
+        (r'<script id="RENDER_DATA"[^>]*>(.*?)</script>', True),
+    ):
+        match = re.search(pat, html, flags=re.DOTALL)
+        if not match:
+            continue
+        try:
+            raw = unquote(match.group(1)) if unescape else match.group(1)
+            parsed = _parse_douyin_payload(json.loads(raw))
+        except ValueError:
+            continue
+        if parsed and (parsed[2] or (parsed[0] and len(parsed[0]) >= 4)):
+            title, author, direct_media_url, duration = parsed
+            return {
+                "title": title or final_url,
+                "id": vid,
+                "uploader": author,
+                "duration": duration,
+                "description": title,
+                "_canonical_url": share_url,
+                "_direct_media_url": direct_media_url,
+                "_metadata_ok": True,
+                "_extraction_error": "",
+            }
+    return None
+
+
+def _extract_kuaishou_graphql(
+    url: str,
+    *,
+    cookies_file: str | None,
+    resolved_proxy: str,
+) -> dict[str, Any] | None:
+    """Query Kuaishou visionVideoDetail GraphQL API using authenticated cookies."""
+    photo_id = _extract_id_from_url(url)
+    ck = _resolve_cookies_file("kuaishou", cookies_file) or None
+    if not photo_id or "/" in photo_id or not ck:
+        return None
+    query = (
+        "query visionVideoDetail($photoId: String, $type: String, $page: String, $webPageArea: String) { "
+        "visionVideoDetail(photoId: $photoId, type: $type, page: $page, webPageArea: $webPageArea) { "
+        "status type author { id name } photo { id duration caption photoUrl coverUrl } } }"
+    )
+    try:
+        payload = http_post_json(
+            "https://www.kuaishou.com/graphql",
+            json_body={
+                "operationName": "visionVideoDetail",
+                "variables": {"photoId": photo_id, "page": "detail"},
+                "query": query,
+            },
+            headers={
+                "Origin": "https://www.kuaishou.com",
+                "Referer": f"https://www.kuaishou.com/short-video/{photo_id}",
+            },
+            timeout=15,
+            impersonate="chrome",
+            cookies_file=ck,
+            proxy=resolved_proxy,
+        )
+    except Exception:
+        return None
+
+    detail = ((payload or {}).get("data") or {}).get("visionVideoDetail")
+    if not isinstance(detail, dict):
+        return None
+    photo = detail.get("photo") or {}
+    if not isinstance(photo, dict):
+        return None
+    media_url = str(photo.get("photoUrl") or "").strip()
+    caption = str(photo.get("caption") or "").strip()
+    if not media_url and not caption:
+        return None
+    author = str(((detail.get("author") or {}).get("name")) or "").strip()
+    duration = _ms_to_seconds(photo.get("duration"))
+    return {
+        "title": caption or url,
+        "id": str(photo.get("id") or photo_id),
+        "uploader": author,
+        "duration": duration,
+        "description": caption,
+        "_canonical_url": url,
+        "_direct_media_url": media_url,
+        "_metadata_ok": True,
+        "_extraction_error": "",
+    }
+
+
 def _extract_cn_short_video_ssr(
     url: str,
     *,
@@ -268,10 +404,18 @@ def _extract_cn_short_video_ssr(
     proxy: str | None = None,
     cookies_file: str | None = None,
 ) -> dict[str, Any] | None:
-    """Fallback HTML/SSR JSON extraction for Douyin and Kuaishou share/video pages."""
+    """Fallback HTML/SSR/GraphQL/Mobile-Share extraction for Douyin and Kuaishou."""
     resolved_proxy = _resolve_proxy_for_platform(platform, proxy)
     ck = _resolve_cookies_file(platform, cookies_file) or None
+    if platform == "douyin":
+        mobile_hit = _extract_douyin_mobile_share(url, resolved_proxy=resolved_proxy)
+        if mobile_hit is not None:
+            return mobile_hit
+
     referer = "https://www.kuaishou.com/" if platform == "kuaishou" else "https://www.douyin.com/"
+    html = ""
+    final_url = url
+    ssr_exc: str | None = None
     try:
         _code, final_url, html = http_get(
             url,
@@ -282,7 +426,7 @@ def _extract_cn_short_video_ssr(
             headers={"Referer": referer},
         )
     except Exception as exc:
-        return {"title": url, "id": _extract_id_from_url(url), "_metadata_ok": False, "_extraction_error": str(exc)}
+        ssr_exc = str(exc)
 
     title = ""
     author = ""
@@ -291,41 +435,28 @@ def _extract_cn_short_video_ssr(
     duration: float | None = None
 
     # Parse Douyin _ROUTER_DATA or RENDER_DATA
-    if platform == "douyin":
+    if platform == "douyin" and html:
         router_m = re.search(r"window\._ROUTER_DATA\s*=\s*(\{.*?\})\s*</script>", html, flags=re.DOTALL)
         if router_m:
             try:
-                rdata = json.loads(router_m.group(1))
-                found = _find_first_dict_with_keys(rdata, ("desc", "video"))
-                if found:
-                    title = str(found.get("desc") or "").strip()
+                parsed = _parse_douyin_payload(json.loads(router_m.group(1)))
+                if parsed:
+                    title, author, direct_media_url, duration = parsed
                     description = title
-                    author = str(((found.get("author") or {}).get("nickname")) or "").strip()
-                    play_urls = (((found.get("video") or {}).get("play_addr") or {}).get("url_list")) or []
-                    if play_urls:
-                        direct_media_url = str(play_urls[0]).replace("playwm", "play")
-                    dur_ms = (found.get("video") or {}).get("duration")
-                    if dur_ms:
-                        duration = round(float(dur_ms) / 1000.0, 2)
             except ValueError:
                 pass
         render_m = re.search(r'<script id="RENDER_DATA"[^>]*>(.*?)</script>', html, flags=re.DOTALL)
         if not title and render_m:
             try:
-                rdata = json.loads(unquote(render_m.group(1)))
-                found = _find_first_dict_with_keys(rdata, ("desc", "video"))
-                if found:
-                    title = str(found.get("desc") or "").strip()
+                parsed = _parse_douyin_payload(json.loads(unquote(render_m.group(1))))
+                if parsed:
+                    title, author, direct_media_url, duration = parsed
                     description = title
-                    author = str(((found.get("author") or {}).get("nickname")) or "").strip()
-                    play_urls = (((found.get("video") or {}).get("play_addr") or {}).get("url_list")) or []
-                    if play_urls:
-                        direct_media_url = str(play_urls[0]).replace("playwm", "play")
             except ValueError:
                 pass
 
     # Parse Kuaishou __APOLLO_STATE__ or __INITIAL_STATE__
-    if platform == "kuaishou":
+    if platform == "kuaishou" and html:
         for pat in (
             r"window\.__APOLLO_STATE__\s*=\s*(\{.*?\})\s*;?\s*</script>",
             r"window\.__INITIAL_STATE__\s*=\s*(\{.*?\})\s*;?\s*</script>",
@@ -351,21 +482,32 @@ def _extract_cn_short_video_ssr(
                 continue
 
     # Generic OpenGraph fallback
-    soup = BeautifulSoup(html, "html.parser")
-    if not title:
-        og_title = soup.find("meta", attrs={"property": "og:title"})
-        if og_title and og_title.get("content"):
-            title = str(og_title["content"]).strip()
-    if not description:
-        og_desc = soup.find("meta", attrs={"property": "og:description"})
-        if og_desc and og_desc.get("content"):
-            description = str(og_desc["content"]).strip()
-    if not direct_media_url:
-        og_vid = soup.find("meta", attrs={"property": "og:video:url"}) or soup.find("meta", attrs={"property": "og:video"})
-        if og_vid and og_vid.get("content"):
-            direct_media_url = str(og_vid["content"]).strip()
+    if html:
+        soup = BeautifulSoup(html, "html.parser")
+        if not title:
+            og_title = soup.find("meta", attrs={"property": "og:title"})
+            if og_title and og_title.get("content"):
+                title = str(og_title["content"]).strip()
+        if not description:
+            og_desc = soup.find("meta", attrs={"property": "og:description"})
+            if og_desc and og_desc.get("content"):
+                description = str(og_desc["content"]).strip()
+        if not direct_media_url:
+            og_vid = soup.find("meta", attrs={"property": "og:video:url"}) or soup.find("meta", attrs={"property": "og:video"})
+            if og_vid and og_vid.get("content"):
+                direct_media_url = str(og_vid["content"]).strip()
+        page_txt = soup.get_text(" ", strip=True)
+    else:
+        page_txt = ""
 
-    page_txt = soup.get_text(" ", strip=True)
+    if platform == "kuaishou" and not direct_media_url:
+        gql_hit = _extract_kuaishou_graphql(final_url, cookies_file=ck, resolved_proxy=resolved_proxy)
+        if gql_hit is not None:
+            return gql_hit
+
+    if ssr_exc and not html:
+        return {"title": url, "id": _extract_id_from_url(url), "_metadata_ok": False, "_extraction_error": ssr_exc}
+
     if not direct_media_url and (not title or len(title) < 4) and any(m in page_txt.lower() for m in VIDEO_BLOCK_MARKERS):
         return {
             "title": f"{platform} verification required",
@@ -417,7 +559,7 @@ def extract_metadata(url: str, *, proxy: str | None = None, cookies_file: str | 
             (
                 _base_ytdlp_cmd(proxy, platform=platform, cookies_file=cookies_file, use_cookies=True)
                 + ["--dump-single-json", "--no-playlist", "--no-warnings", canonical_url],
-                40,
+                50,
             )
         ]
         # On YouTube, try client fallback without cookies if first run hits bot/cookie wall.
@@ -575,7 +717,7 @@ def extract_subtitles(
     yt_api_segments = _extract_youtube_transcript_api(url, langs, proxy=proxy)
     if yt_api_segments:
         return yt_api_segments
-    if platform == "kuaishou":
+    if platform == "kuaishou" or (platform == "douyin" and not _resolve_cookies_file("douyin", cookies_file)):
         return []
 
     resolved_proxy = _resolve_proxy_for_platform(platform, proxy)
@@ -659,40 +801,73 @@ def _decode_audio_pcm(audio_path: Path) -> Any:
     return str(audio_path)
 
 
+def _stream_chunks_to_file(chunks: Any, dest: Path, limit_bytes: int = 150 * 1024 * 1024) -> None:
+    total = 0
+    with dest.open("wb") as fh:
+        for chunk in chunks:
+            if not chunk:
+                continue
+            total += len(chunk)
+            if total > limit_bytes:
+                break
+            fh.write(chunk)
+
+
 def _download_direct_media_for_asr(direct_media_url: str, platform: str, tmpdir: str, proxy: str | None) -> Path | None:
     resolved_proxy = _resolve_proxy_for_platform(platform, proxy)
     video_path = Path(tmpdir) / "source.mp4"
     audio_path = Path(tmpdir) / "audio.mp3"
-    sess = requests.Session()
+    headers = dict(DEFAULT_HEADERS)
+    if platform == "douyin":
+        headers["User-Agent"] = IOS_SAFARI_UA
+        headers["Referer"] = "https://www.iesdouyin.com/"
+    elif platform == "kuaishou":
+        headers["Referer"] = "https://www.kuaishou.com/"
+
+    downloaded = False
     try:
+        from curl_cffi import requests as cffi_requests  # type: ignore
+
+        cffi_kwargs: dict[str, Any] = {
+            "headers": headers,
+            "stream": True,
+            "timeout": 60,
+            "impersonate": "safari_ios" if platform == "douyin" else "chrome",
+        }
         if platform in CN_DIRECT_PLATFORMS and not resolved_proxy:
-            sess.trust_env = False
-            proxies = None
+            cffi_kwargs["proxies"] = {"http": "", "https": ""}
         elif resolved_proxy:
-            proxies = {"http": resolved_proxy, "https": resolved_proxy}
-        else:
-            proxies = None
-        headers = dict(DEFAULT_HEADERS)
-        if platform == "douyin":
-            headers["Referer"] = "https://www.douyin.com/"
-        elif platform == "kuaishou":
-            headers["Referer"] = "https://www.kuaishou.com/"
-        resp = sess.get(direct_media_url, headers=headers, stream=True, timeout=60, proxies=proxies)
-        resp.raise_for_status()
-        total = 0
-        limit_bytes = 150 * 1024 * 1024
-        with video_path.open("wb") as fh:
-            for chunk in resp.iter_content(chunk_size=65536):
-                if not chunk:
-                    continue
-                total += len(chunk)
-                if total > limit_bytes:
-                    break
-                fh.write(chunk)
+            cffi_kwargs["proxies"] = {"http": resolved_proxy, "https": resolved_proxy}
+        cffi_resp = cffi_requests.get(direct_media_url, **cffi_kwargs)
+        try:
+            cffi_resp.raise_for_status()
+            _stream_chunks_to_file(cffi_resp.iter_content(chunk_size=65536), video_path)
+            downloaded = True
+        finally:
+            try:
+                cffi_resp.close()
+            except Exception:
+                pass
     except Exception:
-        return None
-    finally:
-        sess.close()
+        pass
+
+    if not downloaded:
+        sess = requests.Session()
+        try:
+            if platform in CN_DIRECT_PLATFORMS and not resolved_proxy:
+                sess.trust_env = False
+                proxies = None
+            elif resolved_proxy:
+                proxies = {"http": resolved_proxy, "https": resolved_proxy}
+            else:
+                proxies = None
+            with sess.get(direct_media_url, headers=headers, stream=True, timeout=60, proxies=proxies) as resp:
+                resp.raise_for_status()
+                _stream_chunks_to_file(resp.iter_content(chunk_size=65536), video_path)
+        except Exception:
+            return None
+        finally:
+            sess.close()
 
     if not video_path.exists() or video_path.stat().st_size == 0:
         return None
@@ -733,7 +908,10 @@ def transcribe_video_asr(
     try:
         with tempfile.TemporaryDirectory(prefix="kmm-asr-") as tmpdir:
             audio_file: Path | None = None
-            if plat != "kuaishou":
+            skip_ytdlp = (plat == "kuaishou") or (
+                plat == "douyin" and bool(direct_media_url) and not _resolve_cookies_file("douyin", cookies_file)
+            )
+            if not skip_ytdlp:
                 audio_tpl = f"{tmpdir}/audio.%(ext)s"
                 cmd = _base_ytdlp_cmd(proxy, platform=plat, cookies_file=cookies_file) + [
                     "-f",
