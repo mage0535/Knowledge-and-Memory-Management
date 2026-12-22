@@ -125,6 +125,9 @@ def create_service_server(host: str | None = None, port: int | None = None, *, t
                                 enrich_local_flag=bool(body.get("enrich_local", True)), enrich_web_flag=bool(body.get("enrich_web", False)),
                                 use_llm=bool(body.get("use_llm", True)), include_keyframes=bool(body.get("include_keyframes", False)),
                                 strategy=str(body.get("strategy", "auto")), sync_remote=body.get("sync_remote"), dry_run=bool(body.get("dry_run", False)),
+                                download_images=bool(body.get("download_images", True)), vlm_diagrams=bool(body.get("vlm_diagrams", True)),
+                                deep_note=bool(body.get("deep_note", True)), save_source_archive=bool(body.get("save_source_archive", True)),
+                                model_profile=str(body.get("model_profile", "auto")), model=body.get("model"),
                             )
                             self._write_json(HTTPStatus.OK, res)
                         except PermissionError as exc:

@@ -8,7 +8,7 @@ from urllib.parse import urlparse
 from bs4 import BeautifulSoup
 
 from . import ChannelAdapter, ChannelContent, fail_content, register_adapter
-from ._http import extract_markdown_links, http_get, http_post_json
+from ._http import extract_html_fragment, extract_markdown_links, http_get, http_post_json
 
 JUEJIN_ID_RE = re.compile(r"juejin\.cn/(?:post|spost)/([A-Za-z0-9]+)")
 
@@ -31,9 +31,14 @@ class JuejinAdapter(ChannelAdapter):
                 if isinstance(info, dict) and (info.get("mark_content") or info.get("content")):
                     title = str(info.get("title") or "Juejin Article").strip()
                     author = str(((pl or {}).get("author_user_info") or {}).get("user_name") or "").strip()
-                    mark = str(info.get("mark_content") or "").strip() or BeautifulSoup(str(info["content"]), "html.parser").get_text("\n", strip=True)
+                    mark = str(info.get("mark_content") or "").strip()
+                    if mark:
+                        images = list(dict.fromkeys(re.findall(r"!\[[^\]]*\]\((https?://[^)\s]+)\)", mark)))
+                        links = extract_markdown_links(mark)
+                    else:
+                        mark, links, images = extract_html_fragment(BeautifulSoup(str(info["content"]), "html.parser"), link_limit=30)
                     text = f"# {title}\n\nAuthor: {author}\nSource: {url_or_id}\n\n{mark}".strip()
-                    return ChannelContent(source_platform="juejin", source_url=url_or_id, title=title[:180], author=author, language="zh", content_blocks=[{"type": "text", "text": text, "order": 0, "source_ref": url_or_id}], extraction_quality="high", metadata={"article_id": aid, "outbound_links": extract_markdown_links(mark)})
+                    return ChannelContent(source_platform="juejin", source_url=url_or_id, title=title[:180], author=author, language="zh", content_blocks=[{"type": "text", "text": text, "order": 0, "source_ref": url_or_id}], image_assets=images, extraction_quality="high", metadata={"article_id": aid, "outbound_links": links})
             except Exception:
                 pass
         try:
@@ -47,9 +52,8 @@ class JuejinAdapter(ChannelAdapter):
         author = a_el.get_text(" ", strip=True) if a_el else ""
         if not (body_el := soup.select_one(".markdown-body") or soup.select_one(".article-content") or soup.select_one("article")):
             return fail_content("juejin", final_url, "no Juejin article body found", title=title)
-        links = [{"url": str(a["href"]), "text": a.get_text(" ", strip=True)[:120]} for a in body_el.find_all("a", href=True) if str(a.get("href") or "").startswith(("http://", "https://"))]
-        body = body_el.get_text("\n", strip=True)
-        return ChannelContent(source_platform="juejin", source_url=final_url, title=title[:180], author=author, language="zh", content_blocks=[{"type": "text", "text": f"# {title}\n\nAuthor: {author}\nSource: {final_url}\n\n{body}".strip(), "order": 0, "source_ref": final_url}], extraction_quality="high" if body else "low", metadata={"article_id": aid, "outbound_links": links[:30]})
+        body, links, images = extract_html_fragment(body_el, link_limit=30)
+        return ChannelContent(source_platform="juejin", source_url=final_url, title=title[:180], author=author, language="zh", content_blocks=[{"type": "text", "text": f"# {title}\n\nAuthor: {author}\nSource: {final_url}\n\n{body}".strip(), "order": 0, "source_ref": final_url}], image_assets=images, extraction_quality="high" if body else "low", metadata={"article_id": aid, "outbound_links": links[:30]})
 
 
 register_adapter(JuejinAdapter())

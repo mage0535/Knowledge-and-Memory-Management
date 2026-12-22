@@ -265,3 +265,58 @@ def extract_markdown_links(markdown_text: str, limit: int = 30) -> list[dict[str
                 if len(links) >= limit:
                     return links
     return links
+
+
+def extract_html_fragment(
+    root: Any,
+    *,
+    img_attrs: tuple[str, ...] = ("data-src", "data-original", "data-actualsrc", "src"),
+    resolve_link: Any = None,
+    link_limit: int = 30,
+) -> tuple[str, list[dict[str, str]], list[str]]:
+    """Convert an HTML article node into clean Markdown text, preserving inline images and links."""
+    for tag in root(["script", "style", "noscript"]):
+        tag.decompose()
+
+    links, seen_links = [], set()
+    for a in root.find_all("a", href=True):
+        href = str(a.get("href") or "").strip()
+        if resolve_link is not None:
+            href = resolve_link(href)
+        if href.startswith(("http://", "https://")) and href not in seen_links:
+            seen_links.add(href)
+            links.append({"url": href, "text": a.get_text(" ", strip=True)[:120]})
+            if len(links) >= link_limit:
+                break
+
+    images, seen_imgs = [], set()
+    for img in root.select("img"):
+        src = next((str(img.get(k) or "").strip() for k in img_attrs if img.get(k)), "")
+        if not src or src.startswith("data:") or src.lower().endswith(".svg"):
+            continue
+        if src.startswith("//"):
+            src = f"https:{src}"
+        if not src.startswith(("http://", "https://")):
+            continue
+        low = f"{src} {' '.join(img.get('class') or [])}".lower()
+        if any(skip in low for skip in ("avatar", "emoji", "favicon", "wx_fmt=svg")):
+            continue
+        if src not in seen_imgs:
+            seen_imgs.add(src)
+            images.append(src)
+        alt = str(img.get("alt") or "").strip()[:80]
+        if not alt and (fig := img.find_parent("figure")) and (cap := fig.find("figcaption")):
+            alt = cap.get_text(" ", strip=True)[:80]
+        alt = re.sub(r"[\[\]\r\n]+", " ", alt).strip()[:80]
+        img.replace_with(f"\n![{alt or '原文配图'}]({src})\n")
+
+    for level, tag_name in ((2, "h2"), (3, "h3"), (4, "h4")):
+        for h in root.select(tag_name):
+            if (txt := h.get_text(" ", strip=True)):
+                h.replace_with(f"\n{'#' * level} {txt}\n")
+
+    for pre in root.select("pre"):
+        pre.replace_with(f"\n```\n{pre.get_text()}\n```\n")
+
+    text = re.sub(r"\n{3,}", "\n\n", root.get_text("\n", strip=True)).strip()
+    return text, links, images

@@ -50,12 +50,59 @@ def _is_topic_collision(note_path: Path, knowledge_path: Path, *, source_ref: st
     return not ((ko.get("object_id") and object_id and ko["object_id"] == object_id) or (ko.get("source_ref") and source_ref and ko["source_ref"] == source_ref))
 
 
+def resolve_obsidian_target(
+    notes_root: Path,
+    title: str,
+    content: str,
+    *,
+    requested_category: str | None = None,
+    suggested_category: str | None = None,
+    requested_topic: str | None = None,
+    source_ref: str = "",
+    object_id: str = "",
+    config: Any = None,
+    check_collision: bool = True,
+) -> tuple[str, float, str, str, str, Path, Path, Path]:
+    """Resolve closed-set Obsidian category, collision-safe topic, and file paths."""
+    cfg = config or load_taxonomy()
+    cat, conf, method = resolve_category_with_suggestion(
+        title,
+        content,
+        requested_category=requested_category,
+        suggested_category=suggested_category,
+        config=cfg,
+    )
+    topic = sanitize_topic_name(str(requested_topic or title))
+    note_dir, note_path = resolve_obsidian_note_path(notes_root, cat, topic, config=cfg)
+    knowledge_path = note_dir / f"{topic}.knowledge.json"
+    note_id = stable_note_id(topic, content)
+    if check_collision:
+        with _get_write_lock(note_path):
+            if _is_topic_collision(note_path, knowledge_path, source_ref=source_ref, object_id=object_id):
+                topic = sanitize_topic_name(f"{topic[:72]}-{note_id.rsplit('-', 1)[-1][:6]}")
+                note_dir, note_path = resolve_obsidian_note_path(notes_root, cat, topic, config=cfg)
+                knowledge_path = note_dir / f"{topic}.knowledge.json"
+    return cat, conf, method, topic, note_id, note_dir, note_path, knowledge_path
+
+
 class NoteGenerator:
     def generate(
-        self, material: dict[str, Any] | str | None, source_type: str = "article", note_title: str | None = None,
-        *, use_llm: bool = False, layout: str = "legacy", category: str | None = None,
-        references: list[dict[str, Any]] | None = None, enrichment: dict[str, Any] | None = None,
+        self,
+        material: dict[str, Any] | str | None,
+        source_type: str = "article",
+        note_title: str | None = None,
+        *,
+        use_llm: bool = False,
+        layout: str = "legacy",
+        category: str | None = None,
+        references: list[dict[str, Any]] | None = None,
+        enrichment: dict[str, Any] | None = None,
         precomputed_knowledge: dict[str, Any] | None = None,
+        compiled_markdown: str = "",
+        figures: list[dict[str, Any]] | None = None,
+        source_markdown: str = "",
+        save_source_archive: bool = True,
+        model_used: str = "",
     ) -> dict[str, Any]:
         payload = dict(material or {}) if not isinstance(material, str) else {"content": material}
         if note_title:
@@ -84,25 +131,77 @@ class NoteGenerator:
         notes_root = resolve_notes_root()
         if layout == "obsidian":
             assert taxonomy_cfg is not None
-            cat, conf, method = resolve_category_with_suggestion(title, content, requested_category=category, suggested_category=knowledge.get("metadata", {}).get("suggested_category"), config=taxonomy_cfg)
-            topic = sanitize_topic_name(str(payload.get("topic") or title))
-            note_dir, note_path = resolve_obsidian_note_path(notes_root, cat, topic, config=taxonomy_cfg)
-            knowledge_path, note_id = note_dir / f"{topic}.knowledge.json", stable_note_id(topic, content)
-            with _get_write_lock(note_path):
-                if _is_topic_collision(note_path, knowledge_path, source_ref=source_ref, object_id=str(knowledge.get("object_id") or "")):
-                    topic = sanitize_topic_name(f"{topic[:72]}-{note_id.rsplit('-', 1)[-1][:6]}")
-                    note_dir, note_path = resolve_obsidian_note_path(notes_root, cat, topic, config=taxonomy_cfg)
-                    knowledge_path = note_dir / f"{topic}.knowledge.json"
+            cat, conf, method, topic, note_id, note_dir, note_path, knowledge_path = resolve_obsidian_target(
+                notes_root,
+                title,
+                content,
+                requested_category=category,
+                suggested_category=knowledge.get("metadata", {}).get("suggested_category"),
+                requested_topic=str(payload.get("topic") or title),
+                source_ref=source_ref,
+                object_id=str(knowledge.get("object_id") or ""),
+                config=taxonomy_cfg,
+                check_collision=True,
+            )
+            raw_src = (
+                (source_markdown or "").strip()
+                or "\n\n".join(b.get("text", "") for b in (knowledge.get("content_blocks") or []) if b.get("text")).strip()
+                or content.strip()
+            )
+            write_archive = bool(save_source_archive and raw_src)
+            source_archive_path = note_dir / "source.md"
             with _get_write_lock(note_path):
                 ensure_directory(note_dir)
                 rendered = render_obsidian_note(
-                    title=title, topic=topic, category=cat, category_confidence=conf, category_method=method,
-                    source_type=source_type, source_ref=source_ref, tags=tags or knowledge.get("keywords", [])[:6],
-                    knowledge=knowledge, references=references or [], enrichment=enrichment or {}, metadata=metadata,
+                    title=title,
+                    topic=topic,
+                    category=cat,
+                    category_confidence=conf,
+                    category_method=method,
+                    source_type=source_type,
+                    source_ref=source_ref,
+                    tags=tags or knowledge.get("keywords", [])[:6],
+                    knowledge=knowledge,
+                    references=references or [],
+                    enrichment=enrichment or {},
+                    metadata=metadata,
+                    compiled_markdown=compiled_markdown,
+                    figures=figures or [],
+                    model_used=model_used,
+                    has_source_archive=write_archive,
                 )
                 knowledge.setdefault("metadata", {}).update({"category": cat, "topic": topic, "knowledge_object": str(knowledge_path)})
+                if model_used:
+                    knowledge["metadata"]["model_used"] = model_used
+                if write_archive:
+                    archive_md = render_source_archive(
+                        title=title,
+                        topic=topic,
+                        source_ref=source_ref,
+                        author=str(metadata.get("author") or metadata.get("uploader") or ""),
+                        published_at=str(metadata.get("published_at") or metadata.get("created_at") or ""),
+                        source_markdown=raw_src,
+                        figures=figures or [],
+                        extractor=str(metadata.get("extractor", knowledge.get("metadata", {}).get("extractor", "unknown"))),
+                    )
+                    atomic_write_text(source_archive_path, archive_md)
+                    knowledge["metadata"]["source_archive"] = str(source_archive_path)
                 _write_note_pair(notes_root, note_path, rendered, knowledge_path, dumps_knowledge(knowledge))
-            return {"note_id": note_id, "note_path": str(note_path), "knowledge_path": str(knowledge_path), "domain": cat, "category": cat, "category_confidence": conf, "category_method": method, "topic": topic, "title": title, "analysis": knowledge, "markdown": rendered}
+            return {
+                "note_id": note_id,
+                "note_path": str(note_path),
+                "knowledge_path": str(knowledge_path),
+                "source_archive_path": str(source_archive_path) if write_archive else "",
+                "model_used": model_used,
+                "domain": cat,
+                "category": cat,
+                "category_confidence": conf,
+                "category_method": method,
+                "topic": topic,
+                "title": title,
+                "analysis": knowledge,
+                "markdown": rendered,
+            }
 
         domain, rendered_content = str(payload.get("domain") or "personal"), render_knowledge_note(knowledge)
         note_id = stable_note_id(title, rendered_content)
@@ -123,8 +222,85 @@ def _clean_snippet(raw: Any, limit: int = 160) -> str:
     return re.sub(r"\s+", " ", text).strip()[:limit]
 
 
-def render_obsidian_note(*, title: str, topic: str, category: str, category_confidence: float, category_method: str, source_type: str, source_ref: str, tags: list[str], knowledge: dict[str, Any], references: list[dict[str, Any]], enrichment: dict[str, Any], metadata: dict[str, Any]) -> str:
-    fm = {
+def _format_figure_block(fig: dict[str, Any]) -> list[str]:
+    cap = fig.get("vlm_caption") or fig.get("caption") or f"图{fig.get('index', 1)}"
+    rel = str(fig.get("rel_path") or "").strip()
+    out = [f"![{cap}]({rel})"] if rel else []
+    if vlm_md := str(fig.get("vlm_markdown") or "").strip():
+        out.append("")
+        out.append(vlm_md)
+    return out
+
+
+def render_source_archive(
+    *,
+    title: str,
+    topic: str,
+    source_ref: str,
+    author: str = "",
+    published_at: str = "",
+    source_markdown: str,
+    figures: list[dict[str, Any]] | None = None,
+    extractor: str = "unknown",
+) -> str:
+    """Render clean complete original article archive with local assets links."""
+    figs = list(figures or ())
+    fm: dict[str, Any] = {
+        "title": f"{title} — 完整原文存档",
+        "parent_note": f"[[{topic}]]",
+        "source_ref": source_ref,
+        "author": author,
+        "published_at": published_at,
+        "extractor": extractor,
+        "images_count": len(figs),
+        "archived_at": datetime.now(timezone.utc).isoformat(),
+    }
+    lines = [
+        "---",
+        yaml.safe_dump(fm, sort_keys=False, allow_unicode=True).strip(),
+        "---",
+        "",
+        f"# {title}（完整原文存档）",
+        "",
+        f"- 精炼学习笔记: [[{topic}|← 返回精炼知识笔记]]",
+        f"- 原文链接: {source_ref or 'N/A'}",
+        f"- 作者/发布: {author or '未知'} | {published_at or '未知'}",
+        f"- 提取引擎: {extractor}",
+        "",
+        "---",
+        "",
+        source_markdown.strip(),
+    ]
+    unembedded = [f for f in figs if f.get("rel_path") and f["rel_path"] not in source_markdown]
+    if unembedded:
+        lines.extend(["", "## 🖼️ 其余采集配图"])
+        for fig in unembedded:
+            lines.extend(["", *_format_figure_block(fig)])
+    return "\n".join(lines).strip() + "\n"
+
+
+def render_obsidian_note(
+    *,
+    title: str,
+    topic: str,
+    category: str,
+    category_confidence: float,
+    category_method: str,
+    source_type: str,
+    source_ref: str,
+    tags: list[str],
+    knowledge: dict[str, Any],
+    references: list[dict[str, Any]],
+    enrichment: dict[str, Any],
+    metadata: dict[str, Any],
+    compiled_markdown: str = "",
+    figures: list[dict[str, Any]] | None = None,
+    model_used: str = "",
+    has_source_archive: bool = False,
+) -> str:
+    figs = list(figures or ())
+    vlm_n = sum(1 for f in figs if f.get("vlm_caption") or f.get("vlm_markdown"))
+    fm: dict[str, Any] = {
         "title": title, "topic": topic, "category": category, "category_confidence": category_confidence,
         "category_method": category_method, "source_type": source_type, "source_ref": source_ref,
         "author": metadata.get("author") or metadata.get("uploader") or "",
@@ -133,6 +309,31 @@ def render_obsidian_note(*, title: str, topic: str, category: str, category_conf
         "quality_score": (knowledge.get("quality") or {}).get("score", 0.0),
         "created_at": datetime.now(timezone.utc).isoformat(),
     }
+    if model_used:
+        fm["model_used"] = model_used
+    if figs:
+        fm["images_count"] = len(figs)
+    if vlm_n:
+        fm["vlm_diagrams"] = vlm_n
+    if has_source_archive:
+        fm["source_archive"] = "[[source]]"
+
+    extractor_name = str(metadata.get("extractor", knowledge.get("metadata", {}).get("extractor", "unknown")))
+    if compiled_markdown.strip():
+        body = compiled_markdown.strip()
+        lines = ["---", yaml.safe_dump(fm, sort_keys=False, allow_unicode=True).strip(), "---", "", f"# {title}", "", body]
+        unembedded = [f for f in figs if f.get("rel_path") and f["rel_path"] not in body]
+        if unembedded:
+            lines.extend(["", "## 🖼️ 补充配图与视觉解析"])
+            for fig in unembedded:
+                lines.extend(["", *_format_figure_block(fig)])
+        lines.extend(["", "## 📎 原始出处与完整档案", f"- 原文链接: {source_ref or 'N/A'}", f"- 提取引擎: {extractor_name}"])
+        if model_used:
+            lines.append(f"- 编译模型: {model_used}")
+        if has_source_archive:
+            lines.append("- 完整原文归档: [[source|查看完整带图原文存档]]")
+        return "\n".join(lines).strip() + "\n"
+
     lines = ["---", yaml.safe_dump(fm, sort_keys=False, allow_unicode=True).strip(), "---", "", f"# {title}", "", "## 核心结论与摘要", knowledge.get("summary") or "暂无摘要。", "", "## 关键知识点拆解"]
     concepts = knowledge.get("concepts") or []
     lines.extend((f"- **{c.get('name', '')}**: {d}" if (d := c.get("description") or c.get("evidence") or "") else f"- **{c.get('name', '')}**") for c in concepts) if concepts else lines.append("- 暂无显著概念提取。")
@@ -164,7 +365,15 @@ def render_obsidian_note(*, title: str, topic: str, category: str, category_conf
     if not (knowledge.get("open_questions") or knowledge.get("action_items") or knowledge.get("risks")):
         lines.append("- [ ] 复核原始来源并补充个人思考批注。")
     src_text = "\n\n".join(b.get("text", "") for b in (knowledge.get("content_blocks") or []) if b.get("text")).strip()
-    lines.extend(["", "## 原始来源与内容档案", f"- 原始位置: {source_ref or 'N/A'}", f"- 提取器: {metadata.get('extractor', knowledge.get('metadata', {}).get('extractor', 'unknown'))}", "", src_text])
+    lines.extend(["", "## 原始来源与内容档案", f"- 原始位置: {source_ref or 'N/A'}", f"- 提取器: {extractor_name}"])
+    if has_source_archive and (figs or len(src_text) > 1500):
+        lines.append("- 完整原文归档: [[source|查看完整带图原文存档]]")
+        for fig in figs[:8]:
+            lines.extend(["", *_format_figure_block(fig)])
+    else:
+        if has_source_archive:
+            lines.append("- 完整原文归档: [[source|查看完整带图原文存档]]")
+        lines.extend(["", src_text])
     return "\n".join(lines).strip() + "\n"
 
 

@@ -51,10 +51,14 @@ class XAdapter(ChannelAdapter):
 
         if isinstance(art := tweet.get("article"), dict) and isinstance(art.get("content"), dict):
             title = str(art.get("title") or "").strip() or f"X Article by @{handle}"
+            media_map = _build_article_media_map(art.get("media_entities") or [])
+            art_images: list[dict[str, Any]] = []
             if (cover := ((art.get("cover_media") or {}).get("media_info") or {}).get("original_img_url")):
-                images.append(str(cover))
-            art_md, art_links = _render_draftjs_article(art["content"])
+                cmi = (art.get("cover_media") or {}).get("media_info") or {}
+                art_images.append({"url": str(cover), "caption": f"{title} 封面", "width": int(cmi.get("original_img_width") or 0), "height": int(cmi.get("original_img_height") or 0)})
+            art_md, art_links = _render_draftjs_article(art["content"], media_map=media_map, collected_images=art_images)
             links.extend(art_links)
+            images.extend(dict.fromkeys(item["url"] for item in art_images if item.get("url")))
             intro = str(tweet.get("text") or "").strip()
             intro_line = f"{intro}\n\n" if intro and intro not in art_md else ""
             full_text = f"# {title}\n\nAuthor: {author} | Published: {created_at}\nSource: {canonical}\n\n{intro_line}{art_md}".strip()
@@ -63,7 +67,7 @@ class XAdapter(ChannelAdapter):
                 language=str(tweet.get("lang") or "unknown"),
                 content_blocks=[{"type": "text", "text": full_text, "order": 0, "source_ref": canonical}],
                 image_assets=images, extraction_quality="high" if art_md else "medium",
-                metadata={**base_meta, "is_article": True, "outbound_links": _dedup_links(links + extract_markdown_links(full_text))},
+                metadata={**base_meta, "is_article": True, "image_entries": art_images, "outbound_links": _dedup_links(links + extract_markdown_links(full_text))},
             )
 
         raw_text = str(tweet.get("text") or "").strip()
@@ -76,7 +80,13 @@ class XAdapter(ChannelAdapter):
             if q.get("url"):
                 links.append({"url": str(q["url"]), "text": f"Quoted @{qa}"})
         media = tweet.get("media") or {}
-        images.extend(str(p["url"]) for p in (media.get("photos") or ()) if isinstance(p, dict) and p.get("url"))
+        tweet_image_entries: list[dict[str, Any]] = []
+        for idx, p in enumerate(media.get("photos") or (), 1):
+            if isinstance(p, dict) and p.get("url"):
+                purl = str(p["url"])
+                images.append(purl)
+                tweet_image_entries.append({"url": purl, "caption": f"配图{idx}", "width": int(p.get("width") or 0), "height": int(p.get("height") or 0)})
+                parts.append(f"![配图{idx}]({purl})")
         links.extend({"url": str(v["url"]), "text": "Embedded video"} for v in (media.get("videos") or ()) if isinstance(v, dict) and v.get("url"))
         body_text = "\n\n".join(parts).strip()
         return ChannelContent(
@@ -84,7 +94,7 @@ class XAdapter(ChannelAdapter):
             language=str(tweet.get("lang") or "unknown"),
             content_blocks=[{"type": "text", "text": body_text, "order": 0, "source_ref": canonical}],
             image_assets=images, extraction_quality="high" if raw_text else "low",
-            metadata={**base_meta, "is_article": False, "outbound_links": _dedup_links(links + extract_markdown_links(body_text))},
+            metadata={**base_meta, "is_article": False, "image_entries": tweet_image_entries, "outbound_links": _dedup_links(links + extract_markdown_links(body_text))},
         )
 
     def _fetch_vxtwitter(self, screen_name: str, tweet_id: str, errors: list[str]) -> ChannelContent | None:
@@ -138,10 +148,33 @@ def _apply_inline_links(text: str, entity_ranges: list[Any], entity_map: dict[st
     return res
 
 
-def _render_draftjs_article(content: dict[str, Any]) -> tuple[str, list[dict[str, str]]]:
+def _build_article_media_map(media_entities: list[Any]) -> dict[str, dict[str, Any]]:
+    mmap: dict[str, dict[str, Any]] = {}
+    for item in media_entities or ():
+        if not isinstance(item, dict) or not (mid := str(item.get("media_id") or "").strip()):
+            continue
+        mi = item.get("media_info") or {}
+        url = str(mi.get("original_img_url") or ((mi.get("preview_image") or {}).get("original_img_url")) or "").strip()
+        if url.startswith(("http://", "https://")):
+            mmap[mid] = {
+                "url": url,
+                "width": int(mi.get("original_img_width") or 0),
+                "height": int(mi.get("original_img_height") or 0),
+                "typename": str(mi.get("__typename") or ""),
+            }
+    return mmap
+
+
+def _render_draftjs_article(
+    content: dict[str, Any],
+    media_map: dict[str, dict[str, Any]] | None = None,
+    collected_images: list[dict[str, Any]] | None = None,
+) -> tuple[str, list[dict[str, str]]]:
     emap = _normalize_entity_map(content.get("entityMap"))
+    mmap = media_map or {}
     links = [{"url": u, "text": ""} for ent in emap.values() if (u := str(((ent.get("data") or {}).get("url")) or "").strip()).startswith(("http://", "https://"))]
-    out, oidx = [], 0
+    out, oidx, img_num = [], 0, 0
+    seen_img_urls = {str(x.get("url")) for x in (collected_images or ()) if isinstance(x, dict) and x.get("url")}
     for b in content.get("blocks") or []:
         if not isinstance(b, dict):
             continue
@@ -150,11 +183,31 @@ def _render_draftjs_article(content: dict[str, Any]) -> tuple[str, list[dict[str
         if bt == "atomic":
             oidx = 0
             for er in b.get("entityRanges") or ():
-                if isinstance(er, dict) and (d := (emap.get(str(er.get("key"))) or {}).get("data") or {}):
-                    if d.get("markdown"):
-                        out.append(str(d["markdown"]).strip())
-                    elif d.get("caption"):
-                        out.append(f"_{str(d['caption']).strip()}_")
+                if not isinstance(er, dict):
+                    continue
+                ent = emap.get(str(er.get("key"))) or {}
+                etype = str(ent.get("type") or "").upper()
+                d = ent.get("data") or {}
+                if etype == "DIVIDER":
+                    out.append("---")
+                    continue
+                if d.get("markdown"):
+                    out.append(str(d["markdown"]).strip())
+                cap = re.sub(r"[\[\]\r\n]+", " ", str(d.get("caption") or "")).strip()[:80]
+                if etype == "MEDIA" and isinstance(items := d.get("mediaItems"), list):
+                    for mi in items:
+                        if not isinstance(mi, dict):
+                            continue
+                        mid = str(mi.get("mediaId") or mi.get("media_id") or "").strip()
+                        if (m_info := mmap.get(mid)) is not None:
+                            img_num += 1
+                            label = cap or f"图{img_num}"
+                            out.append(f"![{label}]({m_info['url']})")
+                            if collected_images is not None and m_info["url"] not in seen_img_urls:
+                                seen_img_urls.add(m_info["url"])
+                                collected_images.append({"url": m_info["url"], "caption": cap, "width": m_info["width"], "height": m_info["height"]})
+                elif cap and not d.get("markdown"):
+                    out.append(f"_{cap}_")
             continue
         if not txt:
             oidx = 0

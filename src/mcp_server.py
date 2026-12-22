@@ -23,7 +23,7 @@ from knowledge_collector.query_rewrite import preprocess_query
 from knowledge_collector.taxonomy import load_taxonomy
 from notes_rag import create_note, search_notes, sync_notes_to_cloud
 
-SERVER_INFO, SUPPORTED_PROTOCOL_VERSION = {"name": "kmm-mcp", "version": "0.4.2"}, "2024-11-05"
+SERVER_INFO, SUPPORTED_PROTOCOL_VERSION = {"name": "kmm-mcp", "version": "0.5.0"}, "2024-11-05"
 
 
 def _schema(desc: str, props: dict[str, Any] | None = None, req: list[str] | None = None) -> dict[str, Any]:
@@ -43,6 +43,9 @@ TOOLS = {
             "enrich_web": {"type": "boolean", "default": False}, "use_llm": {"type": "boolean", "default": True},
             "include_keyframes": {"type": "boolean", "default": False}, "strategy": {"type": "string", "default": "auto"},
             "sync_remote": {"type": "string"}, "dry_run": {"type": "boolean", "default": False},
+            "download_images": {"type": "boolean", "default": True}, "vlm_diagrams": {"type": "boolean", "default": True},
+            "deep_note": {"type": "boolean", "default": True}, "save_source_archive": {"type": "boolean", "default": True},
+            "model_profile": {"type": "string", "default": "auto"}, "model": {"type": "string"},
         },
         ["url_or_path"],
     ),
@@ -115,6 +118,9 @@ _DISPATCH = {
         enrich_local_flag=bool(a.get("enrich_local", True)), enrich_web_flag=bool(a.get("enrich_web", False)),
         use_llm=bool(a.get("use_llm", True)), include_keyframes=bool(a.get("include_keyframes", False)),
         strategy=str(a.get("strategy", "auto")), sync_remote=a.get("sync_remote"), dry_run=bool(a.get("dry_run", False)),
+        download_images=bool(a.get("download_images", True)), vlm_diagrams=bool(a.get("vlm_diagrams", True)),
+        deep_note=bool(a.get("deep_note", True)), save_source_archive=bool(a.get("save_source_archive", True)),
+        model_profile=str(a.get("model_profile", "auto")), model=a.get("model"),
     ),
     "kmm_collect_web": lambda a: _handle_collect_result(collect_web(a["url"], strategy=str(a.get("strategy", "auto")))),
     "kmm_collect_video": lambda a: _handle_collect_result(collect_video(a["url"], strategy=str(a.get("strategy", "auto"))), include_subtitles=True),

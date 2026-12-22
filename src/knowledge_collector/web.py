@@ -65,11 +65,35 @@ def _attempt_payload(engine: str, ext: dict[str, Any]) -> dict[str, Any]:
     return {"engine": engine, "ok": bool(ext.get("ok")), **{k: ext[k] for k in ("error", "title") if ext.get(k)}}
 
 
+def _extract_markdown_images(text: str, limit: int = 30) -> list[dict[str, Any]]:
+    seen, imgs = set(), []
+    for m in re.finditer(r"!\[([^\]]*)\]\((https?://[^)\s]+)\)", text or ""):
+        url = m.group(2).strip()
+        if url not in seen and not url.lower().endswith(".svg"):
+            seen.add(url)
+            imgs.append({"url": url, "caption": m.group(1).strip()[:120]})
+            if len(imgs) >= limit:
+                break
+    return imgs
+
+
+def _merge_image_assets(existing: list[Any], inline_entries: list[dict[str, Any]]) -> list[Any]:
+    seen, out = set(), []
+    for item in list(existing or ()) + list(inline_entries or ()):
+        url = item.get("url") if isinstance(item, dict) else str(item or "").strip()
+        if url and url not in seen:
+            seen.add(url)
+            out.append(item)
+    return out
+
+
 def _finalize(url: str, strategy: str, ext: dict[str, Any], attempts: list[dict[str, Any]]) -> dict[str, Any]:
     title = (ext.get("title") or urlparse(url).netloc or "web-note").strip()
     content = (ext.get("content") or url).strip()
-    meta = {**dict(ext.get("metadata") or {}), "strategy": strategy, "extractor": ext.get("extractor", "unknown"), "routing_attempts": attempts}
-    return {"title": title, "content": content, "content_blocks": ext.get("content_blocks") or [{"type": "text", "text": content, "order": 0, "source_ref": url}], "extractor": meta["extractor"], "metadata": meta}
+    raw_meta = dict(ext.get("metadata") or {})
+    merged_imgs = _merge_image_assets(raw_meta.get("image_entries") or ext.get("image_assets") or [], _extract_markdown_images(content))
+    meta = {**raw_meta, "strategy": strategy, "extractor": ext.get("extractor", "unknown"), "routing_attempts": attempts}
+    return {"title": title, "content": content, "content_blocks": ext.get("content_blocks") or [{"type": "text", "text": content, "order": 0, "source_ref": url}], "image_assets": merged_imgs, "extractor": meta["extractor"], "metadata": meta}
 
 
 def fetch_url_material(url: str, strategy: str = "auto", *, budget_seconds: float | None = None) -> dict[str, Any]:
@@ -176,7 +200,8 @@ def _extract_via_channel_adapter(url: str) -> dict[str, Any]:
             last_err = f"{plat}: blocked or empty channel content"
             continue
         meta.update({"platform": getattr(c, "source_platform", plat), "author": getattr(c, "author", ""), "published_at": getattr(c, "published_at", ""), "extraction_quality": c.extraction_quality})
-        return {"ok": True, "title": title, "content": text, "content_blocks": blocks, "extractor": f"channel:{plat}", "metadata": meta}
+        imgs = meta.get("image_entries") or list(getattr(c, "image_assets", None) or ())
+        return {"ok": True, "title": title, "content": text, "content_blocks": blocks, "image_assets": imgs, "extractor": f"channel:{plat}", "metadata": meta}
     return {"ok": False, "error": last_err}
 
 

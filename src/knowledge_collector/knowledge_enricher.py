@@ -8,12 +8,24 @@ from typing import Any
 from .channels._http import get_pooled_session, is_no_proxy_host
 
 
-def _search_local_kb(queries: list[str], *, exclude_title: str = "", limit: int = 5) -> list[dict[str, Any]]:
+def _search_local_kb(
+    queries: list[str],
+    *,
+    exclude_title: str = "",
+    exclude_titles: Any = None,
+    limit: int = 5,
+) -> list[dict[str, Any]]:
     try:
         from notes_rag import search_notes
     except ImportError:
         return []
-    hits, seen, excl = [], set(), (exclude_title or "").strip().lower()
+    excl = (exclude_title or "").strip().lower()
+    excluded = {
+        str(x).strip().lower()
+        for x in ([excl] if excl else []) + list(exclude_titles or ())
+        if str(x).strip()
+    }
+    hits, seen = [], set()
     for q in queries[:2]:
         try:
             rows = search_notes(q)
@@ -21,7 +33,7 @@ def _search_local_kb(queries: list[str], *, exclude_title: str = "", limit: int 
             continue
         for r in rows:
             t = str(r.get("title") or "").strip()
-            if not t or t.lower() in {excl, *seen}:
+            if not t or t.lower() in (excluded | seen):
                 continue
             seen.add(t.lower())
             hits.append({"title": t, "source": r.get("source", "local_note"), "url": r.get("url", ""), "snippet": str(r.get("content") or "")[:240], "score": float(r.get("score", 0.5) or 0.5)})
@@ -56,10 +68,22 @@ def _search_anysearch(query: str, *, max_results: int = 4) -> list[dict[str, Any
         return []
 
 
-def enrich_knowledge(title: str, keywords: list[str] | None = None, *, search_local: bool = True, search_web: bool = False, max_queries: int = 2) -> dict[str, Any]:
+def enrich_knowledge(
+    title: str,
+    keywords: list[str] | None = None,
+    *,
+    exclude_titles: Any = None,
+    search_local: bool = True,
+    search_web: bool = False,
+    max_queries: int = 2,
+) -> dict[str, Any]:
     kws = [k.strip() for k in (keywords or ()) if k and k.strip()]
     queries = [q for q in ([title] if title else []) + ([" ".join([title, *kws[:3]]).strip()] if kws else []) if q][:max_queries]
-    local = _search_local_kb(queries, exclude_title=title) if search_local and queries else []
+    local = (
+        _search_local_kb(queries, exclude_title=title, exclude_titles=exclude_titles)
+        if search_local and queries
+        else []
+    )
     web, seen = [], set()
     if search_web and queries:
         for item in (_search_tavily(queries[0]) or _search_anysearch(queries[0])):

@@ -18,8 +18,9 @@ from .citation_expander import expand_citations, extract_candidate_citations
 from .document import DocumentCollector, DocumentConverter
 from .knowledge_enricher import enrich_knowledge
 from .llm_analyzer import LlmKnowledgeAnalyzer
-from .note_generator import NoteGenerator, render_obsidian_note
-from .taxonomy import load_taxonomy, resolve_category_with_suggestion, resolve_obsidian_note_path, sanitize_topic_name, validate_remote_target
+from .media_assets import analyze_diagrams_vlm, download_article_images, rewrite_markdown_image_urls
+from .note_generator import NoteGenerator, render_obsidian_note, resolve_obsidian_target
+from .taxonomy import load_taxonomy, sanitize_topic_name, validate_remote_target
 from .video import detect_platform, fetch_video_material
 from .web import fetch_url_material
 
@@ -90,7 +91,17 @@ def _extract_material(url_or_path: str, *, source_kind: str, strategy: str = "au
             extracted = {"title": doc.title, "content": doc.text_content, "source_type": "document", "source_ref": doc.source_path, "extractor": doc.metadata.get("engine", "document"), "metadata": {"source_format": doc.source_format, **doc.metadata}}
         elif source_kind == "web":
             raw = fetch_url_material(url_or_path, strategy=strategy)
-            extracted = {"title": raw["title"], "content": raw["content"], "content_blocks": raw.get("content_blocks", []), "source_type": "web", "source_ref": url_or_path, "extractor": raw.get("extractor", "web"), "metadata": raw.get("metadata", {})}
+            meta = raw.get("metadata") or {}
+            extracted = {
+                "title": raw["title"],
+                "content": raw["content"],
+                "content_blocks": raw.get("content_blocks", []),
+                "source_type": "web",
+                "source_ref": url_or_path,
+                "extractor": raw.get("extractor", "web"),
+                "metadata": meta,
+                "image_assets": raw.get("image_assets") or meta.get("image_entries") or [],
+            }
         else:
             extracted = {"title": "Quick Knowledge Note", "content": url_or_path, "source_type": "note", "source_ref": "", "extractor": "raw_text", "metadata": {}}
 
@@ -109,12 +120,29 @@ def _extract_material(url_or_path: str, *, source_kind: str, strategy: str = "au
 
 
 def ingest_link(
-    url_or_path: str, *, category: str | None = None, topic: str | None = None, tags: list[str] | None = None,
-    expand_citations_flag: bool = True, max_citations: int = 5, enrich_local_flag: bool = True, enrich_web_flag: bool = False,
-    use_llm: bool = True, include_keyframes: bool = False, strategy: str = "auto", sync_remote: str | None = None,
-    dry_run: bool = False, use_cache: bool | None = None,
+    url_or_path: str,
+    *,
+    category: str | None = None,
+    topic: str | None = None,
+    tags: list[str] | None = None,
+    expand_citations_flag: bool = True,
+    max_citations: int = 5,
+    enrich_local_flag: bool = True,
+    enrich_web_flag: bool = False,
+    use_llm: bool = True,
+    include_keyframes: bool = False,
+    strategy: str = "auto",
+    sync_remote: str | None = None,
+    dry_run: bool = False,
+    use_cache: bool | None = None,
+    download_images: bool = True,
+    vlm_diagrams: bool = True,
+    deep_note: bool = True,
+    save_source_archive: bool = True,
+    model_profile: str = "auto",
+    model: str | None = None,
 ) -> dict[str, Any]:
-    """Unified parallel pipeline: extract -> concurrent (citations + LLM/analysis + enrichment) -> note -> sync."""
+    """Unified parallel pipeline: extract -> concurrent (citations + LLM/analysis + enrichment) -> media/VLM + deep note -> sync."""
     source_kind = detect_source_kind(url_or_path)
     extracted, cache_hit = _extract_material(url_or_path, source_kind=source_kind, strategy=strategy, include_keyframes=include_keyframes, use_cache=use_cache)
     if source_kind == "video":
@@ -123,8 +151,11 @@ def ingest_link(
             raise RuntimeError(f"Video extraction failed ({vmeta.get('platform') or 'video'}): {vmeta.get('extraction_error') or 'failed'}")
 
     title, content = extracted["title"], extracted["content"]
-    raw_links = (extracted.get("metadata") or {}).get("outbound_links") or []
+    meta = extracted.get("metadata") or {}
+    raw_links = meta.get("outbound_links") or []
+    raw_images = extracted.get("image_assets") or meta.get("image_entries") or []
     clamped_refs, taxonomy_cfg = max(0, min(int(max_citations), 10)), load_taxonomy()
+    llm_analyzer = LlmKnowledgeAnalyzer() if use_llm else None
 
     def _run_citations() -> list[dict[str, Any]]:
         if not expand_citations_flag or clamped_refs <= 0:
@@ -133,33 +164,105 @@ def ingest_link(
         return expand_citations(cands, max_refs=clamped_refs)
 
     def _run_analysis() -> dict[str, Any]:
-        if use_llm and (analyzer := LlmKnowledgeAnalyzer()).available:
-            return analyzer.analyze(extracted, source_type=extracted["source_type"], allowed_categories=taxonomy_cfg.allowed_names).to_dict()
+        if llm_analyzer is not None and llm_analyzer.available:
+            return llm_analyzer.analyze(extracted, source_type=extracted["source_type"], allowed_categories=taxonomy_cfg.allowed_names).to_dict()
         return analyze_material(extracted, source_type=extracted["source_type"])
 
     def _run_enrichment() -> dict[str, Any]:
         if not (enrich_local_flag or enrich_web_flag):
             return {"local_related": [], "web_related": [], "wikilinks": []}
-        return enrich_knowledge(title, keywords=_keywords(f"{title}\n{content[:4000]}", limit=6), search_local=enrich_local_flag, search_web=enrich_web_flag)
+        topic_hint = sanitize_topic_name(topic or title)
+        return enrich_knowledge(
+            title,
+            keywords=_keywords(f"{title}\n{content[:4000]}", limit=6),
+            exclude_titles=[title, topic_hint],
+            search_local=enrich_local_flag,
+            search_web=enrich_web_flag,
+        )
 
     with ThreadPoolExecutor(max_workers=3) as pool:
         f_refs, f_ko, f_enr = pool.submit(_run_citations), pool.submit(_run_analysis), pool.submit(_run_enrichment)
         references, knowledge, enrichment = f_refs.result(), f_ko.result(), f_enr.result()
 
+    notes_root = resolve_notes_root()
     remote_target = sync_remote if sync_remote is not None else os.environ.get("KMM_SYNC_REMOTE", "").strip()
     if dry_run:
-        chosen_cat, cat_conf, cat_method = resolve_category_with_suggestion(title, content, requested_category=category, suggested_category=knowledge.get("metadata", {}).get("suggested_category"), config=taxonomy_cfg)
-        clean_topic = sanitize_topic_name(topic or title)
-        _, note_path = resolve_obsidian_note_path(resolve_notes_root(), chosen_cat, clean_topic, config=taxonomy_cfg)
-        preview_md = render_obsidian_note(title=title, topic=clean_topic, category=chosen_cat, category_confidence=cat_conf, category_method=cat_method, source_type=extracted["source_type"], source_ref=extracted["source_ref"], tags=list(tags or knowledge.get("keywords", [])[:6]), knowledge=knowledge, references=references, enrichment=enrichment, metadata=extracted.get("metadata") or {})
+        chosen_cat, cat_conf, cat_method, clean_topic, _, _, note_path, _ = resolve_obsidian_target(
+            notes_root,
+            title,
+            content,
+            requested_category=category,
+            suggested_category=knowledge.get("metadata", {}).get("suggested_category"),
+            requested_topic=topic or title,
+            source_ref=extracted.get("source_ref", ""),
+            object_id=str(knowledge.get("object_id") or ""),
+            config=taxonomy_cfg,
+            check_collision=False,
+        )
+        preview_md = render_obsidian_note(title=title, topic=clean_topic, category=chosen_cat, category_confidence=cat_conf, category_method=cat_method, source_type=extracted["source_type"], source_ref=extracted["source_ref"], tags=list(tags or knowledge.get("keywords", [])[:6]), knowledge=knowledge, references=references, enrichment=enrichment, metadata=meta)
         return {
             "ok": True, "dry_run": True, "cache_hit": cache_hit, "source_kind": source_kind, "extractor": extracted.get("extractor", ""),
             "title": title, "category": chosen_cat, "category_confidence": cat_conf, "category_method": cat_method,
             "topic": clean_topic, "note_path": str(note_path), "remote_note_path": f"{validate_remote_target(remote_target).rstrip('/')}/{chosen_cat}/{clean_topic}/{clean_topic}.md" if remote_target else "",
-            "references_count": len(references), "references": references, "enrichment": enrichment, "markdown_preview": preview_md[:3000], "content_chars": len(content),
+            "references_count": len(references), "images_detected": len(raw_images), "references": references, "enrichment": enrichment, "markdown_preview": preview_md[:3000], "content_chars": len(content),
         }
 
-    note = NoteGenerator().generate({**extracted, "topic": topic or title, "tags": list(tags or ())}, source_type=extracted["source_type"], use_llm=use_llm, layout="obsidian", category=category, references=references, enrichment=enrichment, precomputed_knowledge=knowledge)
+    chosen_cat, _, _, resolved_topic, _, note_dir, _, _ = resolve_obsidian_target(
+        notes_root,
+        title,
+        content,
+        requested_category=category,
+        suggested_category=knowledge.get("metadata", {}).get("suggested_category"),
+        requested_topic=topic or title,
+        source_ref=extracted.get("source_ref", ""),
+        object_id=str(knowledge.get("object_id") or ""),
+        config=taxonomy_cfg,
+        check_collision=True,
+    )
+    source_markdown = "\n\n".join(b.get("text", "") for b in (extracted.get("content_blocks") or []) if b.get("text")).strip() or content
+    downloaded_figs: list[dict[str, Any]] = []
+    if download_images and raw_images:
+        downloaded_figs = download_article_images(raw_images, note_dir / "assets", source_url=extracted.get("source_ref", ""))
+        if downloaded_figs and vlm_diagrams:
+            downloaded_figs = analyze_diagrams_vlm(downloaded_figs, title=title)
+        if downloaded_figs:
+            source_markdown, _ = rewrite_markdown_image_urls(source_markdown, downloaded_figs)
+
+    compiled_md, model_used = "", ""
+    if use_llm and deep_note:
+        compiler = llm_analyzer if llm_analyzer is not None else LlmKnowledgeAnalyzer()
+        if compiler.available or model:
+            compiled_md, model_used = compiler.compile_study_note(
+                title=title,
+                content=source_markdown or content,
+                source_type=extracted["source_type"],
+                source_ref=extracted.get("source_ref", ""),
+                author=str(meta.get("author") or meta.get("uploader") or ""),
+                published_at=str(meta.get("published_at") or meta.get("created_at") or ""),
+                category=chosen_cat,
+                knowledge=knowledge,
+                references=references,
+                enrichment=enrichment,
+                figures=downloaded_figs,
+                model_profile=model_profile,
+                model_override=model,
+            )
+
+    note = NoteGenerator().generate(
+        {**extracted, "topic": resolved_topic, "tags": list(tags or ())},
+        source_type=extracted["source_type"],
+        use_llm=False,
+        layout="obsidian",
+        category=chosen_cat,
+        references=references,
+        enrichment=enrichment,
+        precomputed_knowledge=knowledge,
+        compiled_markdown=compiled_md,
+        figures=downloaded_figs,
+        source_markdown=source_markdown,
+        save_source_archive=save_source_archive,
+        model_used=model_used,
+    )
     from notes_rag.index import invalidate_notes_index
     invalidate_notes_index(resolve_notes_root())
 
@@ -221,9 +324,13 @@ def ingest_link(
         "topic": note["topic"],
         "note_path": note["note_path"],
         "knowledge_path": note["knowledge_path"],
+        "source_archive_path": note.get("source_archive_path", ""),
         "sync": sync_status,
         "content_chars": len(content),
         "references_count": len(references),
+        "images_downloaded": len(downloaded_figs),
+        "vlm_diagrams_analyzed": sum(1 for f in downloaded_figs if f.get("vlm_caption") or f.get("vlm_markdown")),
+        "model_used": model_used,
         "summary": str(knowledge.get("summary") or "")[:600],
         "extractor": extracted.get("extractor", ""),
         "cache_hit": cache_hit,

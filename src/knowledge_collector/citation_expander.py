@@ -50,7 +50,10 @@ def _score_candidate(url: str, anchor: str, source_url: str) -> float:
     score += 1.0 if (anchor and len(anchor.strip()) >= 4 and not anchor.strip().startswith("http")) else 0.0
     score += 0.8 if (source_url and urlparse(source_url).netloc.lower() != host) else 0.0
     score += 1.0 if p.path.lower().endswith(".pdf") else 0.0
-    score -= 0.7 if len(p.path.strip("/")) == 0 else 0.0
+    segs = [s for s in p.path.split("/") if s]
+    score -= 0.7 if not segs else 0.0
+    if host in {"x.com", "www.x.com", "twitter.com", "www.twitter.com"} and len(segs) <= 1:
+        score -= 1.5
     return round(score, 2)
 
 
@@ -86,9 +89,11 @@ def _fetch_single_citation(candidate: dict[str, Any], *, max_chars_per_ref: int 
     url = candidate["url"]
     try:
         validate_public_url(url, check_dns=False)
-        mat = fetch_url_material(url, strategy="simple_page")
+        mat = fetch_url_material(url, strategy="auto", budget_seconds=12.0)
         body = (mat.get("content") or "").strip()
-        return {"url": url, "anchor": candidate.get("anchor", ""), "domain": candidate.get("domain", ""), "title": (mat.get("title") or candidate.get("anchor") or url)[:180], "summary": body[:500].replace("\n", " ").strip(), "excerpt": body[:max_chars_per_ref], "extractor": mat.get("extractor", "simple_page"), "ok": bool(body and body != url)}
+        summary_lines = [ln.strip() for ln in body.splitlines() if ln.strip() and not ln.startswith(("# ", "Author:", "Source:"))]
+        summary_text = (" ".join(summary_lines) or body)[:500].replace("\n", " ").strip()
+        return {"url": url, "anchor": candidate.get("anchor", ""), "domain": candidate.get("domain", ""), "title": (mat.get("title") or candidate.get("anchor") or url)[:180], "summary": summary_text, "excerpt": body[:max_chars_per_ref], "extractor": mat.get("extractor", "auto"), "ok": bool(body and body != url)}
     except Exception as exc:
         return _failed_ref(candidate, str(exc))
 

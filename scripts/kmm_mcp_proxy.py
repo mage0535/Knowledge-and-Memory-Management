@@ -20,7 +20,7 @@ def _load_token() -> str:
 
 def main() -> int:
     endpoint = f"{os.environ.get('KMM_SERVICE_URL', 'http://127.0.0.1:18860').rstrip('/')}/mcp"
-    bearer, timeout, opener = _load_token(), float(os.environ.get("KMM_PROXY_TIMEOUT", "180")), build_opener(ProxyHandler({}))
+    bearer, timeout, opener = _load_token(), float(os.environ.get("KMM_PROXY_TIMEOUT", "240")), build_opener(ProxyHandler({}))
     headers = {"Content-Type": "application/json", **({"Authorization": f"Bearer {bearer}"} if bearer else {})}
 
     for line in sys.stdin:
