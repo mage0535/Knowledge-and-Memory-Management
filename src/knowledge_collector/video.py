@@ -12,13 +12,12 @@ import sys
 import tempfile
 import threading
 from typing import Any
-from urllib.parse import unquote, urlparse
+from urllib.parse import quote, unquote, urlparse
 
 from bs4 import BeautifulSoup
-import requests
 
 from runtime_support import CollectionResult
-from .channels._http import DEFAULT_HEADERS, http_get, http_post_json, validate_public_url
+from .channels._http import DEFAULT_HEADERS, get_pooled_session, http_get, http_post_json, validate_public_url
 from .note_generator import generate_note
 
 IOS_SAFARI_UA = (
@@ -154,8 +153,10 @@ def _extract_id_from_url(url: str) -> str:
 
 def _fetch_youtube_oembed(url: str, resolved_proxy: str) -> dict[str, Any] | None:
     try:
+        oembed_url = f"https://www.youtube.com/oembed?url={quote(url, safe='')}&format=json"
+        validate_public_url(oembed_url, check_dns=False)
         proxies = {"http": resolved_proxy, "https": resolved_proxy} if resolved_proxy else None
-        resp = requests.get(f"https://www.youtube.com/oembed?url={url}&format=json", headers=DEFAULT_HEADERS, timeout=6, proxies=proxies)
+        resp = get_pooled_session(force_direct=not bool(resolved_proxy), proxy=resolved_proxy).get(oembed_url, headers=DEFAULT_HEADERS, timeout=6, proxies=proxies)
         if resp.status_code == 200 and isinstance(data := resp.json(), dict) and data.get("title"):
             return data
     except Exception:

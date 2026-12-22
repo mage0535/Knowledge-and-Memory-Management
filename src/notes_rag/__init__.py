@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, wait
 import json
 import os
 import shutil
@@ -47,9 +47,19 @@ class NotesRAGManager:
 
     def search(self, query, domains=None):
         _qinfo = preprocess_query(query)
-        with ThreadPoolExecutor(max_workers=4) as executor:
-            futures = [executor.submit(self._search_local_markdown, query, domains), executor.submit(self._search_state_db, query), executor.submit(self._search_hindsight, query), executor.submit(self._search_gbrain, query)]
-            sources = [f.result() for f in futures]
+        timeout_s = max(0.5, float(os.environ.get("KMM_SEARCH_TIMEOUT", "8")))
+        pool = ThreadPoolExecutor(max_workers=4)
+        futures = [pool.submit(self._search_local_markdown, query, domains), pool.submit(self._search_state_db, query), pool.submit(self._search_hindsight, query), pool.submit(self._search_gbrain, query)]
+        sources: list[list[dict]] = []
+        try:
+            done, _ = wait(futures, timeout=timeout_s)
+            for fut in done:
+                try:
+                    sources.append(fut.result())
+                except Exception:
+                    continue
+        finally:
+            pool.shutdown(wait=False, cancel_futures=True)
         fused, seen = [], set()
         for batch in sources:
             for row in batch:

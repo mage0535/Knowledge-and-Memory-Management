@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 from typing import Any
 
-import requests
+from .channels._http import get_pooled_session, is_no_proxy_host
 
 
 def _search_local_kb(queries: list[str], *, exclude_title: str = "", limit: int = 5) -> list[dict[str, Any]]:
@@ -38,10 +38,11 @@ def _search_tavily(query: str, *, max_results: int = 4) -> list[dict[str, Any]]:
     if not (key := os.environ.get("TAVILY_API_KEY", "").strip()):
         return []
     try:
-        resp = requests.post("https://api.tavily.com/search", json={"api_key": key, "query": query, "max_results": max_results, "search_depth": "basic"}, headers={"Content-Type": "application/json"}, timeout=15)
+        url = "https://api.tavily.com/search"
+        resp = get_pooled_session(force_direct=is_no_proxy_host(url)).post(url, json={"api_key": key, "query": query, "max_results": max_results, "search_depth": "basic"}, headers={"Content-Type": "application/json"}, timeout=15)
         resp.raise_for_status()
         return _web_items(resp.json().get("results") or [], "tavily", max_results)
-    except (requests.RequestException, ValueError):
+    except Exception:
         return []
 
 

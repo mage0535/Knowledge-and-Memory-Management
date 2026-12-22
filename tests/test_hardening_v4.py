@@ -201,3 +201,194 @@ def test_refinement_default_slug_and_cli_standalone(monkeypatch, tmp_path: Path)
     rc_hc = subprocess.run([sys.executable, str(REPO / "scripts" / "kmm_health_check.py")], capture_output=True, text=True, env=env_hc)
     assert rc_hc.returncode == 0
     assert (tmp_path / "ah" / "knowledge" / "kmm-health.json").exists()
+
+
+def test_llm_multi_model_failover_and_responses_sse(monkeypatch):
+    from knowledge_collector import llm_analyzer as lm
+
+    lm.clear_llm_circuit_breakers()
+    calls: list[tuple[str, dict]] = []
+
+    class FakeResp:
+        def __init__(self, status=200, json_data=None, text="", content_type="application/json"):
+            self.status_code, self._json, self.text = status, json_data, text
+            self.headers = {"Content-Type": content_type}
+
+        def raise_for_status(self):
+            if self.status_code >= 400:
+                raise RuntimeError(f"HTTP {self.status_code}")
+
+        def json(self):
+            return self._json
+
+    class FakeSess:
+        def post(self, url, json=None, headers=None, timeout=None, proxies=None):
+            calls.append((url, json or {}))
+            if "api.deepseek.com" in url:
+                raise RuntimeError("deepseek transient 503")
+            if "token.sensenova.cn" in url:
+                return FakeResp(json_data={"choices": [{"message": {"content": '{"summary": "sense ok", "claims": [{"text": "c1", "evidence": "e1", "confidence": 0.9}]}'}}]})
+            if "/responses" in url:
+                sse = (
+                    'event: response.output_text.delta\ndata: {"type":"response.output_text.delta","delta":"{\\"summary\\": \\"gpt sse ok\\","}\n\n'
+                    'event: response.output_text.delta\ndata: {"type":"response.output_text.delta","delta":" \\"claims\\": [{\\"text\\": \\"c2\\", \\"evidence\\": \\"e2\\", \\"confidence\\": 0.95}]}"}\n\n'
+                    'event: response.completed\ndata: {"type":"response.completed","response":{"output":[]}}\n\n'
+                )
+                return FakeResp(text=sse, content_type="text/event-stream")
+            raise AssertionError(f"unexpected url: {url}")
+
+    monkeypatch.setattr(lm, "_get_llm_session", lambda: FakeSess())
+    monkeypatch.setenv("KMM_LLM_PROVIDER", "deepseek")
+    monkeypatch.setenv("KMM_LLM_BASE_URL", "https://api.deepseek.com")
+    monkeypatch.setenv("KMM_LLM_MODEL", "deepseek-chat")
+    monkeypatch.setenv("KMM_LLM_API_KEY", "dummy-ds")
+    monkeypatch.setenv("KMM_LLM_FALLBACK_PROVIDER", "openai-compatible")
+    monkeypatch.setenv("KMM_LLM_FALLBACK_BASE_URL", "https://token.sensenova.cn/v1")
+    monkeypatch.setenv("KMM_LLM_FALLBACK_MODEL", "sensenova-6.8-flash-lite")
+    monkeypatch.setenv("KMM_LLM_FALLBACK_API_KEY", "dummy-sn")
+    monkeypatch.setenv("KMM_GPT_CRED", "dummy-gpt")
+    monkeypatch.setenv("KMM_LLM_FALLBACKS", json.dumps([{"provider": "openai-responses", "base_url": "http://127.0.0.1:18798/v1/responses", "model": "gpt-6.3-astra", "api_key_env": "KMM_GPT_CRED", "timeout": 65}]))
+    try:
+        a = lm.LlmKnowledgeAnalyzer()
+        assert len(a.targets) == 3
+        ko = a.analyze({"title": "Failover", "content": "Long enough article body to test failover and thinking/json flags."})
+        assert ko.metadata["extractor"] == "llm/openai-compatible:sensenova-6.8-flash-lite"
+        assert "deepseek-chat" in ko.metadata["llm_fallback_from"]
+        assert calls[0][1].get("response_format") == {"type": "json_object"}
+        assert calls[1][1].get("thinking") == {"type": "disabled"}
+
+        # Primary circuit is now open; tripping SenseNova falls through to Tier 3 GPT Responses SSE
+        monkeypatch.setattr(FakeSess, "post", lambda self, url, json=None, **kw: (
+            (_ for _ in ()).throw(RuntimeError("sense down")) if "sensenova" in url
+            else FakeResp(text='event: response.completed\ndata: {"type":"response.completed","response":{"output":[{"content":[{"text":"{\\"summary\\": \\"gpt sse ok\\", \\"claims\\": [{\\"text\\": \\"c2\\", \\"evidence\\": \\"e2\\", \\"confidence\\": 0.9}]}"}]}]}}\n', content_type="text/event-stream")
+        ))
+        ko2 = lm.LlmKnowledgeAnalyzer().analyze({"title": "Tier3", "content": "Article text routed straight past tripped primary and failing secondary to GPT."})
+        assert ko2.metadata["extractor"] == "llm/openai-responses:gpt-6.3-astra"
+        assert ko2.summary == "gpt sse ok"
+
+        # Map all fail skips Reduce immediately
+        a.chunk_chars = 30
+        reduce_calls = []
+
+        def fail_map_call(prompt, timeout=None):
+            reduce_calls.append(prompt)
+            raise RuntimeError("chunk boom")
+
+        monkeypatch.setattr(a, "_call_llm_json", fail_map_call)
+        sample_chunks = a._split_chunks("chunk one body text! " * 6)
+        with pytest.raises(RuntimeError, match="all LLM map chunks failed"):
+            a._llm_analyze({"content": "chunk one body text! " * 6}, "article")
+        assert len(reduce_calls) == len(sample_chunks)
+        assert not any("Analyze this" in p for p in reduce_calls)
+    finally:
+        lm.clear_llm_circuit_breakers()
+
+
+def test_fts5_cjk_bigram_and_schema_migration(tmp_path: Path):
+    import sqlite3
+    from contextlib import closing
+    from notes_rag.index import LocalNotesIndex, default_index_path, escape_fts_query
+
+    assert '"深度"' in escape_fts_query("深度学习", expand_cjk_bigrams=True)
+    assert '"学习"' in escape_fts_query("深度学习", expand_cjk_bigrams=True)
+    assert escape_fts_query("深度学习") == '"深度学习"'
+
+    notes_dir = tmp_path / "notes"
+    sub = notes_dir / "专业技术" / "深度学习指南"
+    sub.mkdir(parents=True)
+    (sub / "深度学习指南.md").write_text("# 深度学习指南\n\n强化学习与深度学习优化方法。", encoding="utf-8")
+
+    db_path = default_index_path(notes_dir)
+    with closing(sqlite3.connect(str(db_path))) as conn, conn:
+        conn.executescript(
+            "CREATE TABLE docs (id INTEGER PRIMARY KEY AUTOINCREMENT, rel_path TEXT UNIQUE NOT NULL, abs_path TEXT NOT NULL, mtime_ns INTEGER NOT NULL, size INTEGER NOT NULL, title TEXT NOT NULL, category TEXT NOT NULL, content TEXT NOT NULL);"
+            "CREATE VIRTUAL TABLE docs_fts USING fts5(title, category, content, tokenize='unicode61');"
+        )
+        conn.execute("INSERT INTO docs(rel_path, abs_path, mtime_ns, size, title, category, content) VALUES ('stale', 'stale', 1, 1, 'old', 'c', 'old')")
+
+    idx = LocalNotesIndex(notes_dir, db_path, sync_ttl=0.0)
+    idx.sync(force=True)
+    with closing(sqlite3.connect(str(db_path))) as conn:
+        conn.row_factory = sqlite3.Row
+        ver = conn.execute("SELECT value FROM meta WHERE key = 'schema_ver'").fetchone()["value"]
+        assert ver == "v2_cjk_bigram"
+        assert conn.execute("SELECT d.title FROM docs_fts f JOIN docs d ON f.rowid = d.id WHERE docs_fts MATCH ?", (escape_fts_query("深度", expand_cjk_bigrams=True),)).fetchall()
+        assert conn.execute("SELECT d.title FROM docs_fts f JOIN docs d ON f.rowid = d.id WHERE docs_fts MATCH ?", (escape_fts_query("深度学习", expand_cjk_bigrams=True),)).fetchall()
+    hits = idx.search("深度学习")
+    assert hits and hits[0]["title"] == "深度学习指南"
+
+
+def test_pipeline_no_negative_video_cache_and_deepcopy(monkeypatch, tmp_path: Path):
+    from knowledge_collector import pipeline as pipe_mod
+
+    pipe_mod.clear_extract_cache()
+    monkeypatch.setenv("KMM_NOTES_DIR", str(tmp_path / "notes"))
+    monkeypatch.setenv("KMM_CATEGORIES", "Technology,Other")
+    monkeypatch.setenv("KMM_EXTRACT_CACHE_TTL", "60")
+    calls = {"n": 0}
+
+    def fake_video(url: str, **_kw):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return {"title": url, "content": url, "source_type": "video", "source_ref": url, "extractor": "failed", "transcript": "", "metadata": {"platform": "youtube", "_metadata_ok": False, "extraction_error": "transient error"}}
+        return {"title": "OK Video", "content": "Valid video transcript body", "source_type": "video", "source_ref": url, "extractor": "mock", "transcript": "Valid video transcript body", "metadata": {"platform": "youtube", "_metadata_ok": True, "outbound_links": []}}
+
+    monkeypatch.setattr(pipe_mod, "fetch_video_material", fake_video)
+    with pytest.raises(RuntimeError, match="transient error"):
+        pipe_mod.ingest_link("https://www.youtube.com/watch?v=retry123", dry_run=True, expand_citations_flag=False, use_cache=True)
+
+    res = pipe_mod.ingest_link("https://www.youtube.com/watch?v=retry123", dry_run=True, expand_citations_flag=False, use_cache=True)
+    assert res["cache_hit"] is False and calls["n"] == 2
+
+    m1, h1 = pipe_mod._extract_material("https://www.youtube.com/watch?v=retry123", source_kind="video", use_cache=True)
+    assert h1 is True
+    m1["metadata"]["mutated"] = True
+    m2, h2 = pipe_mod._extract_material("https://www.youtube.com/watch?v=retry123", source_kind="video", use_cache=True)
+    assert h2 is True and "mutated" not in m2["metadata"]
+
+    # Singleflight deduplicates concurrent extraction of the same URL
+    web_calls = {"n": 0}
+    started = threading.Event()
+    release = threading.Event()
+
+    def slow_web(url: str, strategy: str = "auto"):
+        web_calls["n"] += 1
+        started.set()
+        release.wait(timeout=3.0)
+        return {"title": "SF", "content": "Singleflight extracted body content for concurrency check.", "extractor": "mock", "metadata": {"outbound_links": []}}
+
+    monkeypatch.setattr(pipe_mod, "fetch_url_material", slow_web)
+    out: list[tuple[str, bool]] = []
+
+    def worker():
+        mat, hit = pipe_mod._extract_material("https://example.com/singleflight-test", source_kind="web", use_cache=True)
+        out.append((mat["title"], hit))
+
+    t1 = threading.Thread(target=worker)
+    t1.start()
+    started.wait(timeout=2.0)
+    t2 = threading.Thread(target=worker)
+    t2.start()
+    time.sleep(0.05)
+    release.set()
+    t1.join(timeout=3.0)
+    t2.join(timeout=3.0)
+    assert web_calls["n"] == 1
+    assert sorted(h for _, h in out) == [False, True]
+    pipe_mod.clear_extract_cache()
+
+
+def test_search_notes_outer_timeout(monkeypatch, tmp_path: Path):
+    from notes_rag import NotesRAGManager
+
+    mgr = NotesRAGManager()
+    monkeypatch.setenv("KMM_SEARCH_TIMEOUT", "0.5")
+    monkeypatch.setattr(mgr, "_search_local_markdown", lambda q, d=None: [{"title": "Local Hit", "content": "Matched note", "score": 0.9, "url": "local", "source": "local_note"}])
+    monkeypatch.setattr(mgr, "_search_state_db", lambda q: [])
+    monkeypatch.setattr(mgr, "_search_hindsight", lambda q: (time.sleep(2.0) or []))
+    monkeypatch.setattr(mgr, "_search_gbrain", lambda q: [])
+
+    t0 = time.monotonic()
+    hits = mgr.search("Local Hit")
+    assert time.monotonic() - t0 < 1.5
+    assert hits and hits[0]["title"] == "Local Hit"

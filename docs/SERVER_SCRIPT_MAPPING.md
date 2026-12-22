@@ -1,25 +1,21 @@
 # KMM Server Script Mapping
 
-Last reviewed: 2026-06-29
+Last reviewed: 2026-12-22
 
-## Covered by repository-managed KMM
+## Covered by repository-managed KMM (`configs/managed_scripts.txt`)
 
 - `book_cache_manager.py`
-- `book_keyword_index.py`
 - `book_to_skill.py`
-- `distill_methodologies.py`
-- `doc_parse_router.py`
-- `gbrain_compact.py`
-- `gbrain_link_orphans.py`
-- `gray_validation_suite.py`
 - `install_rclone_drives.sh`
+- `kmm_cli.py` (consolidates `analyze`, `book-index`, `distill`, `fetch`, `gbrain-compact`, `gbrain-orphans`, `gray-validate`, `parse`, `recall`, `shadow-compare`)
+- `kmm_e2e_smoke.py`
+- `kmm_health_check.py`
+- `kmm_mcp_proxy.py`
 - `knowledge_discovery.py`
-- `knowledge_fetch_router.py`
-- `lightweight_recall.py`
 - `nightly_maintenance.py`
 - `onedrive_bidirectional_sync.sh`
-- `recall_shadow_compare.py`
 - `sensenova_dispatcher.py`
+- `sensitive_scan.py`
 - `verify_plugin.sh`
 
 ## Belongs to sidecar or broader server operations, not KMM

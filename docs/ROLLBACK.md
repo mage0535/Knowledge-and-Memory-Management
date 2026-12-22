@@ -16,7 +16,7 @@ If a cutover breaks KMM-managed runtime behavior:
 
 ```bash
 <server-agent-home>/scripts/verify_plugin.sh
-python3 <server-agent-home>/scripts/gray_validation_suite.py
+python3 <server-agent-home>/scripts/kmm_cli.py gray-validate
 ```
 
 ## Data safety rule

@@ -7,7 +7,7 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-blue)](https://www.python.org/)
-[![Version 0.4.0](https://img.shields.io/badge/Version-0.4.0-blue)](plugin.yaml)
+[![Version 0.4.1](https://img.shields.io/badge/Version-0.4.1-blue)](plugin.yaml)
 [![yt-dlp 2026.12](https://img.shields.io/badge/yt--dlp-2026.12-green)](https://github.com/yt-dlp/yt-dlp)
 [![PRs Welcome](https://img.shields.io/badge/PRs-welcome-brightgreen)](https://github.com/mage0535/Knowledge-and-Memory-Management/pulls)
 
@@ -315,9 +315,9 @@ print(r['source'], '-', len(r['results']), '条结果')
 |------|------|------|
 | 凌晨维护(含知识发现) | nightly_maintenance.py | 每日 03:30 |
 | OneDrive 双向同步 | onedrive_bidirectional_sync.sh | 每 4 小时 |
-| 知识图谱孤页修复 | gbrain_link_orphans.py | 每日 03:30 |
+| 知识图谱孤页修复 | `kmm_cli.py gbrain-orphans` | 每日 03:30 |
 | 书籍缓存清理 | book_cache_cleanup.sh | 每周日 03:30 |
-| 知识图谱压缩 | gbrain_compact.py | 每周日 03:30 |
+| 知识图谱压缩 | `kmm_cli.py gbrain-compact` | 每周日 03:30 |
 | 渠道内容总管线 | channel_publish.sh | 每日 13 次 |
 
 ### Skill 链路
@@ -371,7 +371,7 @@ knowledge-discovery（自动化）
 | `AnySearchClient.extract_detail(url)` | 提取结构化网页/Reddit 内容（返回 `{url, title, content}`） |
 | `AnySearchClient.extract(url)` | 提取清洗后的纯 Markdown 正文 |
 
-### 7. HTTP + MCP 多端共享服务 (v0.4.0)
+### 7. HTTP + MCP 多端共享服务 (v0.4.1)
 
 ```bash
 # 启动带 Bearer Token 鉴权的统一后端服务
@@ -393,6 +393,12 @@ KMM_SERVICE_URL=http://127.0.0.1:18860 KMM_SERVICE_TOKEN_FILE=/path/to/bearer.ke
 | `KMM_ALLOWED_REMOTE_PREFIXES` / `KMM_SYNC_REMOTE` | 云盘同步白名单前缀与默认目标 |
 | `KMM_ALLOWED_LOCAL_ROOTS` | HTTP 服务模式下允许读取本地文档的根目录白名单 |
 | `KMM_EXTRACT_CACHE_TTL` | 管线 URL 抽取结果的内存有界 TTL 缓存秒数 |
+| `KMM_MAX_HEAVY_JOBS` | 视频 ASR / 文档解析等重任务的并发信号量上限（默认 `2`） |
+| `KMM_ASYNC_SYNC` | 设为 `1` 时 `ingest_link` 写盘后异步后台执行云同步，不阻塞请求返回 |
+| `KMM_SEARCH_TIMEOUT` | 三层检索并发聚合外层总超时预算秒数（默认 `8`） |
+| `KMM_LLM_FALLBACK_PROVIDER` / `KMM_LLM_FALLBACK_BASE_URL` / `KMM_LLM_FALLBACK_MODEL` / `KMM_LLM_FALLBACK_API_KEY` | 备用 LLM 故障转移通道（含按端点 60s 熔断器） |
+| `KMM_LLM_FALLBACKS` | 多模型有序故障转移 JSON 列表（支持 `openai-responses` SSE、`disable_thinking`、`json_mode`、`timeout`） |
+| `KMM_LLM_DISABLE_THINKING` / `KMM_LLM_JSON_MODE` | 显式开启非推理模式（SenseNova 自动启用）与结构化 JSON 输出模式（DeepSeek 自动启用） |
 | `KMM_SERVICE_TOKEN` / `KMM_SERVICE_TOKEN_FILE` | `http_service.py` Bearer 鉴权密钥（fail-closed） |
 | `KMM_VIDEO_PROXY` / `KMM_CN_VIDEO_PROXY` | 海外视频（YouTube/TikTok）与国内视频（B站/抖音/快手，默认直连）分流代理 |
 | `KMM_REDDIT_PROXY` | Reddit 专用代理（未设置时部分路径可复用 `KMM_VIDEO_PROXY`） |
@@ -404,6 +410,12 @@ KMM_SERVICE_URL=http://127.0.0.1:18860 KMM_SERVICE_TOKEN_FILE=/path/to/bearer.ke
 ---
 
 ## 更新日志
+
+### 2026-12-22 (v0.4.1 多模型高可用、中文 FTS5 双字索引与缓存/连接收敛)
+
+- **多模型 LLM 故障转移与防卡死 (`llm_analyzer.py`)**：支持按序配置主模型 + `KMM_LLM_FALLBACK_*` + `KMM_LLM_FALLBACKS` JSON 链（已适配标准 `chat/completions` 与 `openai-responses` SSE 流式协议），自带按端点 60 秒熔断器（`KMM_LLM_CIRCUIT_SECONDS`）、DeepSeek 自动启用 `json_mode`、SenseNova 自动注入 `thinking: {"type": "disabled"}`、响应 JSON 边界切片提取，以及 Map 分片全败立即中止跳过冗余 Reduce 请求。
+- **中文 2-gram FTS5 增量索引 (`notes_rag/index.py` + `notes_rag/__init__.py`)**：在保留 `unicode61` 分词前提下为 `docs_fts` 标题/分类/正文与查询增加中文双字切分（`v2_cjk_bigram` 表结构版本自动迁移重建，兼容既有 `book_fts`/`state.db` 精确匹配），消除纯中文查询退化全表 `LIKE` 的瓶颈；`NotesRAGManager.search` 新增 `KMM_SEARCH_TIMEOUT` 外层并发超时收敛。
+- **无负缓存与单飞防重 (`pipeline.py` + 连接池收敛)**：禁止将失败视频/空内容写入 `_EXTRACT_CACHE`，命中与入库统一使用 `copy.deepcopy` 隔离可变嵌套结构，加入同键单飞合并与 `KMM_MAX_HEAVY_JOBS`（默认 `2`）重任务并发护栏；`_search_tavily` 与 YouTube oEmbed 并入 `_http.py` 共享连接池，对齐 `README` 与二级运维文档旧脚本引用。
 
 ### 2026-12-22 (v0.4.0 性能架构、安全加固与代码精简重构)
 

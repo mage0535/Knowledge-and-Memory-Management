@@ -16,7 +16,7 @@
 3. Record current checksums and cron entries
 4. Run repository installer in non-interactive mode
 5. Run `verify_plugin.sh`
-6. Run `gray_validation_suite.py`
+6. Run `python3 scripts/kmm_cli.py gray-validate`
 
 ## After release
 

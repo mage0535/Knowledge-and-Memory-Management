@@ -1,10 +1,15 @@
-# 知识采集管线 — 全工具清单 (v0.4.0)
+# 知识采集管线 — 全工具清单 (v0.4.1)
 
 ## 总览
 
 本插件集成了 KMM 公开运行时中的全模态采集、引用展开、精炼、检索与安全归档工具链。
 
-**最新更新 (2026-12-22, v0.4.0 性能架构、安全加固与代码收敛)：**
+**最新更新 (2026-12-22, v0.4.1 多模型高可用、中文 FTS5 双字索引与并发/缓存收敛)：**
+- **多模型故障转移与防卡死 (`llm_analyzer.py`)**：支持有序主备链（`KMM_LLM_*` → `KMM_LLM_FALLBACK_*` → `KMM_LLM_FALLBACKS`，同时兼容标准 Chat Completions 与 `openai-responses` SSE），内置按端点 60s 熔断器、DeepSeek 自动 `json_mode`、SenseNova 自动 `thinking: {"type": "disabled"}`、Map 全败跳过 Reduce 与 JSON 边界切片提取。
+- **中文 2-gram FTS5 + 召回超时收敛 (`notes_rag`)**：`docs_fts` 支持中文双字切分索引与自动 `v2_cjk_bigram` 表迁移（2 字及多字中文直走 FTS5，不回落全表 `LIKE`），`NotesRAGManager.search` 新增 `KMM_SEARCH_TIMEOUT` 外层并发预算。
+- **无负缓存与并发护栏 (`pipeline.py`)**：失败视频与空正文不再写入 `_EXTRACT_CACHE`，命中/入库统一深拷贝隔离并支持同键单飞合并，重任务（视频 ASR/文档解析）经 `KMM_MAX_HEAVY_JOBS` 信号量限流，`_search_tavily` 与 YouTube oEmbed 并入共享连接池。
+
+**v0.4.0 性能架构、安全加固与代码收敛延续保留：**
 - **外置 WAL+FTS5 增量索引与并发管线**：新增 `src/notes_rag/index.py`（`.kmm_fts.sqlite3` 置于 `notes_root` 上级目录，不与云同步冲突），200 条合成笔记基准测试中热检索均值降至 `1.219 ms`（对比朴素扫描 `2.381 ms`），命中 `KMM_EXTRACT_CACHE_TTL` URL 抽取缓存后入库耗自由 `54.84 ms` 降至 `1.39 ms`（`39.3x`）；配合 `ThreadPoolExecutor` 并发合成（引用展开 + 分析 + 延伸）、`requests.Session` 连接池、`mtime` 缓存与 30s 侧车熔断器。
 - **SSRF / 路径隔离 / 原子写入加固**：`validate_public_url` + 7 跳手工重定向 SSRF 校验、HTTP 上下文 `KMM_ALLOWED_LOCAL_ROOTS` 本地读盘白名单、`http_service.py` fail-closed Bearer 鉴权、`domains` 目录穿越拦截、`os.replace` 原子写盘与 Obsidian 重名防冲突、Windows 保留名后缀、`contextlib.closing` SQLite 连接释放与 `llm_fallback_reason` 记录。
 - **代码收敛至 `-48.7%` LOC**：`src/` + `scripts/` 从 `13,008` 行（67 个 `.py` 文件）收敛至 `6,678` 行（52 个 `.py` 文件），10 个独立运维/检索/解析脚本统一收口至 `scripts/kmm_cli.py`。

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+import copy
 import logging
 import os
 from pathlib import Path
@@ -24,8 +25,19 @@ from .web import fetch_url_material
 
 VIDEO_EXTENSIONS = {".mp4", ".mov", ".mkv", ".webm", ".avi", ".mp3", ".m4a", ".wav"}
 logger = logging.getLogger(__name__)
-_CACHE_LOCK = threading.Lock()
+_CACHE_LOCK, _INFLIGHT_LOCK = threading.Lock(), threading.Lock()
 _EXTRACT_CACHE: dict[tuple[str, str, bool], tuple[float, dict[str, Any]]] = {}
+_INFLIGHT_EVENTS: dict[tuple[str, str, bool], threading.Event] = {}
+_HEAVY_SEM = threading.BoundedSemaphore(max(1, int(os.environ.get("KMM_MAX_HEAVY_JOBS", "2"))))
+
+
+def _is_cacheable_extraction(source_kind: str, extracted: dict[str, Any]) -> bool:
+    if source_kind == "video":
+        meta = extracted.get("metadata") or {}
+        return bool(meta.get("_metadata_ok") or (extracted.get("transcript") or "").strip())
+    if source_kind == "web":
+        return bool((extracted.get("content") or "").strip())
+    return False
 
 
 def clear_extract_cache() -> None:
@@ -53,28 +65,47 @@ def detect_source_kind(url_or_path: str) -> str:
 
 def _extract_material(url_or_path: str, *, source_kind: str, strategy: str = "auto", include_keyframes: bool = False, use_cache: bool | None = None) -> tuple[dict[str, Any], bool]:
     ttl, cache_key = _extract_cache_ttl(use_cache=use_cache), (url_or_path, f"{source_kind}:{strategy}", bool(include_keyframes))
-    if ttl > 0 and source_kind in {"web", "video"}:
-        with _CACHE_LOCK:
-            if (hit := _EXTRACT_CACHE.get(cache_key)) is not None and (time.monotonic() - hit[0]) < ttl:
-                return dict(hit[1]), True
+    cache_enabled = ttl > 0 and source_kind in {"web", "video"}
+    waiter: threading.Event | None = None
+    for _attempt in range(2):
+        if cache_enabled:
+            with _CACHE_LOCK:
+                if (hit := _EXTRACT_CACHE.get(cache_key)) is not None and (time.monotonic() - hit[0]) < ttl:
+                    return copy.deepcopy(hit[1]), True
+            with _INFLIGHT_LOCK:
+                if (inflight := _INFLIGHT_EVENTS.get(cache_key)) is None:
+                    waiter = _INFLIGHT_EVENTS[cache_key] = threading.Event()
+                    break
+            inflight.wait(timeout=60.0)
+        else:
+            break
 
-    if source_kind == "video":
-        extracted = fetch_video_material(url_or_path, extract_subtitles_flag=(strategy != "metadata_only"), use_asr=(strategy != "metadata_only"), include_keyframes=include_keyframes)
-    elif source_kind == "document":
-        doc = DocumentCollector().collect(url_or_path)
-        extracted = {"title": doc.title, "content": doc.text_content, "source_type": "document", "source_ref": doc.source_path, "extractor": doc.metadata.get("engine", "document"), "metadata": {"source_format": doc.source_format, **doc.metadata}}
-    elif source_kind == "web":
-        raw = fetch_url_material(url_or_path, strategy=strategy)
-        extracted = {"title": raw["title"], "content": raw["content"], "content_blocks": raw.get("content_blocks", []), "source_type": "web", "source_ref": url_or_path, "extractor": raw.get("extractor", "web"), "metadata": raw.get("metadata", {})}
-    else:
-        extracted = {"title": "Quick Knowledge Note", "content": url_or_path, "source_type": "note", "source_ref": "", "extractor": "raw_text", "metadata": {}}
+    try:
+        if source_kind == "video":
+            with _HEAVY_SEM:
+                extracted = fetch_video_material(url_or_path, extract_subtitles_flag=(strategy != "metadata_only"), use_asr=(strategy != "metadata_only"), include_keyframes=include_keyframes)
+        elif source_kind == "document":
+            with _HEAVY_SEM:
+                doc = DocumentCollector().collect(url_or_path)
+            extracted = {"title": doc.title, "content": doc.text_content, "source_type": "document", "source_ref": doc.source_path, "extractor": doc.metadata.get("engine", "document"), "metadata": {"source_format": doc.source_format, **doc.metadata}}
+        elif source_kind == "web":
+            raw = fetch_url_material(url_or_path, strategy=strategy)
+            extracted = {"title": raw["title"], "content": raw["content"], "content_blocks": raw.get("content_blocks", []), "source_type": "web", "source_ref": url_or_path, "extractor": raw.get("extractor", "web"), "metadata": raw.get("metadata", {})}
+        else:
+            extracted = {"title": "Quick Knowledge Note", "content": url_or_path, "source_type": "note", "source_ref": "", "extractor": "raw_text", "metadata": {}}
 
-    if ttl > 0 and source_kind in {"web", "video"}:
-        with _CACHE_LOCK:
-            if len(_EXTRACT_CACHE) >= 128:
-                _EXTRACT_CACHE.pop(min(_EXTRACT_CACHE, key=lambda k: _EXTRACT_CACHE[k][0]), None)
-            _EXTRACT_CACHE[cache_key] = (time.monotonic(), dict(extracted))
-    return extracted, False
+        if cache_enabled and _is_cacheable_extraction(source_kind, extracted):
+            with _CACHE_LOCK:
+                if len(_EXTRACT_CACHE) >= 128:
+                    _EXTRACT_CACHE.pop(min(_EXTRACT_CACHE, key=lambda k: _EXTRACT_CACHE[k][0]), None)
+                _EXTRACT_CACHE[cache_key] = (time.monotonic(), copy.deepcopy(extracted))
+        return extracted, False
+    finally:
+        if waiter is not None:
+            waiter.set()
+            with _INFLIGHT_LOCK:
+                if _INFLIGHT_EVENTS.get(cache_key) is waiter:
+                    _INFLIGHT_EVENTS.pop(cache_key, None)
 
 
 def ingest_link(

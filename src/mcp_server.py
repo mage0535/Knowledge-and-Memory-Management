@@ -23,7 +23,7 @@ from knowledge_collector.query_rewrite import preprocess_query
 from knowledge_collector.taxonomy import load_taxonomy
 from notes_rag import create_note, search_notes, sync_notes_to_cloud
 
-SERVER_INFO, SUPPORTED_PROTOCOL_VERSION = {"name": "kmm-mcp", "version": "0.4.0"}, "2024-11-05"
+SERVER_INFO, SUPPORTED_PROTOCOL_VERSION = {"name": "kmm-mcp", "version": "0.4.1"}, "2024-11-05"
 
 
 def _schema(desc: str, props: dict[str, Any] | None = None, req: list[str] | None = None) -> dict[str, Any]:

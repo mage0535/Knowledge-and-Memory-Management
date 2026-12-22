@@ -12,12 +12,40 @@ import time
 from typing import Any
 
 _TOKEN_RE = re.compile(r"[A-Za-z0-9_]+|[\u4e00-\u9fff]{2,}")
+_CJK_RUN_RE = re.compile(r"[\u4e00-\u9fff]{2,}")
+_SCHEMA_VER = "v2_cjk_bigram"
 _INDEX_LOCK = threading.Lock()
 _INDEXES: dict[str, "LocalNotesIndex"] = {}
 
 
-def escape_fts_query(query: str, max_terms: int = 8) -> str:
-    return " ".join(f'"{t}"' for t in _TOKEN_RE.findall(query or "")[:max_terms] if t)
+def _cjk_bigrams(text: str, *, max_chars: int = 50000) -> list[str]:
+    out: list[str] = []
+    for run in _CJK_RUN_RE.findall((text or "")[:max_chars]):
+        out.extend(run[i : i + 2] for i in range(len(run) - 1))
+    return out
+
+
+def _fts_text(text: str) -> str:
+    raw = text or ""
+    if not (bgs := _cjk_bigrams(raw)):
+        return raw
+    return f"{raw}\n{' '.join(bgs)}"
+
+
+def escape_fts_query(query: str, max_terms: int = 8, *, expand_cjk_bigrams: bool = False) -> str:
+    if not expand_cjk_bigrams:
+        return " ".join(f'"{t}"' for t in _TOKEN_RE.findall(query or "")[:max_terms] if t)
+    tokens: list[str] = []
+    seen: set[str] = set()
+    for t in _TOKEN_RE.findall(query or ""):
+        items = _cjk_bigrams(t, max_chars=256) if _CJK_RUN_RE.fullmatch(t) else [t]
+        for tok in items:
+            if tok and tok not in seen:
+                seen.add(tok)
+                tokens.append(tok)
+                if len(tokens) >= max_terms:
+                    return " ".join(f'"{x}"' for x in tokens)
+    return " ".join(f'"{x}"' for x in tokens)
 
 
 def default_index_path(notes_root: Path) -> Path:
@@ -75,10 +103,17 @@ class LocalNotesIndex:
     def _init_schema(self) -> None:
         with closing(self._connect()) as conn, conn:
             conn.executescript(
+                "CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);"
                 "CREATE TABLE IF NOT EXISTS docs (id INTEGER PRIMARY KEY AUTOINCREMENT, rel_path TEXT UNIQUE NOT NULL, abs_path TEXT NOT NULL, mtime_ns INTEGER NOT NULL, size INTEGER NOT NULL, title TEXT NOT NULL, category TEXT NOT NULL, content TEXT NOT NULL);"
                 "CREATE VIRTUAL TABLE IF NOT EXISTS docs_fts USING fts5(title, category, content, tokenize='unicode61');"
             )
-            self._known_meta = {r["rel_path"]: (int(r["mtime_ns"]), int(r["size"])) for r in conn.execute("SELECT rel_path, mtime_ns, size FROM docs")}
+            row = conn.execute("SELECT value FROM meta WHERE key = 'schema_ver'").fetchone()
+            if (row["value"] if row else "") != _SCHEMA_VER:
+                conn.executescript("DELETE FROM docs; DELETE FROM docs_fts;")
+                conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('schema_ver', ?)", (_SCHEMA_VER,))
+                self._known_meta = {}
+            else:
+                self._known_meta = {r["rel_path"]: (int(r["mtime_ns"]), int(r["size"])) for r in conn.execute("SELECT rel_path, mtime_ns, size FROM docs")}
 
     def _scan_markdown_files(self) -> dict[str, tuple[Path, int, int, str]]:
         if not self.notes_root.exists():
@@ -128,7 +163,7 @@ class LocalNotesIndex:
                         conn.execute("DELETE FROM docs_fts WHERE rowid = ?", (doc_id,))
                     else:
                         doc_id = int(conn.execute("INSERT INTO docs(rel_path, abs_path, mtime_ns, size, title, category, content) VALUES (?, ?, ?, ?, ?, ?, ?)", (rel, str(path), mtime_ns, size, title, cat, text)).lastrowid)
-                    conn.execute("INSERT INTO docs_fts(rowid, title, category, content) VALUES (?, ?, ?, ?)", (doc_id, title, cat, text))
+                    conn.execute("INSERT INTO docs_fts(rowid, title, category, content) VALUES (?, ?, ?, ?)", (doc_id, _fts_text(title), _fts_text(cat), _fts_text(text)))
                     self._known_meta[rel] = (mtime_ns, size)
             self._last_sync_at = time.monotonic()
 
@@ -140,7 +175,7 @@ class LocalNotesIndex:
         rows: list[sqlite3.Row] = []
 
         with closing(self._connect()) as conn, conn:
-            if fts_expr := escape_fts_query(raw_q):
+            if fts_expr := escape_fts_query(raw_q, max_terms=12, expand_cjk_bigrams=True):
                 try:
                     params: list[Any] = [fts_expr]
                     sql = f"SELECT d.title, d.abs_path, d.rel_path, d.content, bm25(docs_fts) AS rank_score FROM docs_fts f JOIN docs d ON f.rowid = d.id WHERE docs_fts MATCH ?{_domain_sql('d.rel_path', doms, params)} ORDER BY rank_score LIMIT ?"

@@ -21,11 +21,8 @@ Horizon (采集 HN + TechCrunch + ArsTechnica)
 ## 使用
 
 ```bash
-# 查看 Horizon 最新采集数据预览
-python3 /path/to/hermes/scripts/distill_methodologies.py --summary
-
-# 写入方法论缓存
-python3 /path/to/hermes/scripts/distill_methodologies.py --cache
+# 查看 Horizon 最新采集数据并输出方法论摘要
+python3 $AGENT_HOME/scripts/kmm_cli.py distill
 ```
 
 ## 工作原理

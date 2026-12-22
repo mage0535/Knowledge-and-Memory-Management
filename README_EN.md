@@ -9,7 +9,7 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-blue)](https://www.python.org/)
-[![Version 0.4.0](https://img.shields.io/badge/Version-0.4.0-blue)](plugin.yaml)
+[![Version 0.4.1](https://img.shields.io/badge/Version-0.4.1-blue)](plugin.yaml)
 [![yt-dlp 2026.12](https://img.shields.io/badge/yt--dlp-2026.12-green)](https://github.com/yt-dlp/yt-dlp)
 [![PRs Welcome](https://img.shields.io/badge/PRs-welcome-brightgreen)](https://github.com/mage0535/Knowledge-and-Memory-Management/pulls)
 
@@ -212,7 +212,7 @@ Runs automatically every Sunday. Manual trigger:
 python3 knowledge_discovery.py
 ```
 
-### HTTP + MCP Shared Service (v0.4.0)
+### HTTP + MCP Shared Service (v0.4.1)
 
 ```bash
 # Start unified backend service with Bearer Token authentication
@@ -234,6 +234,12 @@ KMM_SERVICE_URL=http://127.0.0.1:18860 KMM_SERVICE_TOKEN_FILE=/path/to/bearer.ke
 | `KMM_ALLOWED_REMOTE_PREFIXES` / `KMM_SYNC_REMOTE` | Cloud sync remote prefix allowlist and default destination |
 | `KMM_ALLOWED_LOCAL_ROOTS` | Local root directory allowlist enforced under HTTP service mode |
 | `KMM_EXTRACT_CACHE_TTL` | Bounded in-memory TTL cache duration (seconds) for extracted pipeline URLs |
+| `KMM_MAX_HEAVY_JOBS` | Bounded concurrency semaphore for heavy video ASR / document jobs (default `2`) |
+| `KMM_ASYNC_SYNC` | Set to `1` to run post-write cloud sync in the background without blocking ingestion response |
+| `KMM_SEARCH_TIMEOUT` | Outer concurrency budget (seconds) for multi-layer `search_notes` aggregation (default `8`) |
+| `KMM_LLM_FALLBACK_PROVIDER` / `KMM_LLM_FALLBACK_BASE_URL` / `KMM_LLM_FALLBACK_MODEL` / `KMM_LLM_FALLBACK_API_KEY` | Secondary LLM failover target with per-endpoint 60s circuit breaker |
+| `KMM_LLM_FALLBACKS` | Ordered JSON failover list supporting `openai-responses` SSE, `disable_thinking`, `json_mode`, and `timeout` |
+| `KMM_LLM_DISABLE_THINKING` / `KMM_LLM_JSON_MODE` | Explicit no-think (auto-enabled on SenseNova) and JSON object mode (auto-enabled on DeepSeek) |
 | `KMM_SERVICE_TOKEN` / `KMM_SERVICE_TOKEN_FILE` | Fail-closed Bearer authentication token for `http_service.py` |
 | `KMM_VIDEO_PROXY` / `KMM_CN_VIDEO_PROXY` | Proxy routing split for international (YouTube/TikTok) vs. CN domestic (Bilibili/Douyin/Kuaishou, default direct) video platforms |
 | `KMM_REDDIT_PROXY` | Dedicated Reddit proxy (selected paths reuse `KMM_VIDEO_PROXY` when unset) |
@@ -315,6 +321,12 @@ User search → search_notes("BYD 2026Q1 earnings")
 ---
 
 ## Changelog
+
+### v0.4.1 (2026-12-22 — Multi-Model Failover, CJK FTS5 Bigrams & Hardening)
+
+- **Multi-Model LLM Failover & Fast-Fail (`llm_analyzer.py`)**: Supports primary + `KMM_LLM_FALLBACK_*` + `KMM_LLM_FALLBACKS` JSON chains across standard Chat Completions and `openai-responses` SSE streams, with per-endpoint 60s circuit-breaking, auto `json_mode` for DeepSeek, auto `thinking: {"type": "disabled"}` for SenseNova, fenced JSON slicing, and skipping Reduce when all Map chunks fail.
+- **CJK 2-Gram FTS5 Search & Outer Deadline (`notes_rag/index.py`, `notes_rag/__init__.py`)**: Adds CJK bigram expansion to `docs_fts` and queries (with automatic `v2_cjk_bigram` schema migration while preserving exact matching for `book_fts` / `state.db`), plus bounded `KMM_SEARCH_TIMEOUT` across multi-layer search futures.
+- **No-Negative Cache, Singleflight & Pooled Clients (`pipeline.py`, `video.py`, `knowledge_enricher.py`)**: Blocks caching failed/empty extractions, enforces `copy.deepcopy` isolation, deduplicates concurrent same-key extractions via singleflight events, limits heavy ASR/document tasks via `KMM_MAX_HEAVY_JOBS`, reuses `get_pooled_session`, and cleans up retired script names in secondary docs.
 
 ### v0.4.0 (2026-12-22 — Performance Overhaul, Security Hardening & ~49% LOC Consolidation)
 

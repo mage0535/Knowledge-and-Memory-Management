@@ -37,7 +37,7 @@ def collect_health() -> dict:
         install_info = {k.strip(): v.strip() for ln in mp.read_text(encoding="utf-8").splitlines() if "=" in ln for k, v in [ln.split("=", 1)]}
     sync_log = Path("/var/log/rclone-sync.log")
     return {
-        "generated_at": datetime.now(timezone.utc).isoformat(), "kmm_version": "0.4.0",
+        "generated_at": datetime.now(timezone.utc).isoformat(), "kmm_version": "0.4.1",
         "agent_home": str(agent_home), "notes_root": str(notes_root),
         "notes": {"total": sum(1 for _ in notes_root.rglob("*.md")) if exists else 0, "knowledge_objects": sum(1 for _ in notes_root.rglob("*.knowledge.json")) if exists else 0, "by_domain": domains},
         "install": install_info,

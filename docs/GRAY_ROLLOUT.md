@@ -21,11 +21,11 @@ bash install.sh
 
 ```bash
 <server-agent-home>/scripts/verify_plugin.sh
-python3 <server-agent-home>/scripts/gray_validation_suite.py
+python3 <server-agent-home>/scripts/kmm_cli.py gray-validate
 ```
 
 5. Compare outputs from:
-- `lightweight_recall.py`
+- `kmm_cli.py recall --query "agent memory architecture" --limit 5`
 - `knowledge_discovery.py`
 - `onedrive_bidirectional_sync.sh --dry-run` or `KMM_SYNC_DRY_RUN=true`
 

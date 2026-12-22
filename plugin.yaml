@@ -1,6 +1,6 @@
 # Plugin Manifest
 name: "Knowledge and Memory Management"
-version: "0.4.0"
+version: "0.4.1"
 description: "全模态知识采集、引用展开、结构化笔记生成、RAG检索与云盘同步插件"
 author: "Knowledge-Memory-Project"
 license: "MIT"
