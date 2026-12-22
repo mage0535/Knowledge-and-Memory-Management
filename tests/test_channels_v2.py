@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 import sys
+import time
 
 import pytest
 
@@ -576,3 +577,138 @@ def test_new_channel_and_video_fallbacks(monkeypatch):
     assert ks_gql["uploader"] == "快手讲堂"
     assert ks_gql["_direct_media_url"] == "https://cdn.example.com/ks_gql.mp4"
     assert ks_gql["duration"] == 120.0
+
+
+def test_reddit_plan_a_extensions(monkeypatch, tmp_path):
+    from knowledge_collector.channels import reddit as reddit_mod
+
+    rd = reddit_mod.RedditAdapter()
+
+    # 1. Subreddit JSON Listing parsing
+    listing_payload = {
+        "kind": "Listing",
+        "data": {
+            "children": [
+                {
+                    "kind": "t3",
+                    "data": {
+                        "title": "PEP 750 Template Strings",
+                        "author": "pycore",
+                        "subreddit": "Python",
+                        "score": 412,
+                        "permalink": "/r/Python/comments/pep750/pep_750/",
+                        "url": "https://peps.python.org/pep-0750/",
+                        "selftext": "Discussion summary",
+                        "created_utc": 1700000200,
+                    },
+                }
+            ]
+        },
+    }
+    monkeypatch.setattr(reddit_mod, "http_get", lambda url, **kw: (200, url, json.dumps(listing_payload)))
+    res_listing = rd.fetch("https://www.reddit.com/r/Python/top/")
+    assert res_listing.extraction_quality == "medium"
+    assert res_listing.metadata["via"] == "reddit-json-listing"
+    assert "PEP 750 Template Strings" in res_listing.content_blocks[0]["text"]
+    assert res_listing.metadata["outbound_links"][0]["url"] == "https://peps.python.org/pep-0750/"
+
+    # 2. Cookie + old.reddit.com HTML fallback (subreddit + thread + block-shell rejection)
+    ck_file = tmp_path / "reddit_cookies.json"
+    ck_file.write_text('[{"name": "reddit_session", "value": "dummy"}]', encoding="utf-8")
+    monkeypatch.setenv("KMM_REDDIT_COOKIE_FILE", str(ck_file))
+    monkeypatch.delenv("REDDIT_CLIENT_ID", raising=False)
+    monkeypatch.delenv("REDDIT_CLIENT_SECRET", raising=False)
+
+    old_sub_html = """<html><head><title>top scoring links : Python</title></head><body>
+    <div id="siteTable">
+      <div class="thing id-t3_abc link" data-score="320" data-author="alice" data-subreddit="Python" data-permalink="/r/Python/comments/abc/clean/" data-url="https://docs.python.org/3.14/" data-timestamp="1700000000000">
+        <a class="title may-blank" href="/r/Python/comments/abc/clean/">Python 3.14 Free-Threading Notes</a>
+      </div>
+    </div></body></html>"""
+    old_thread_html = """<html><head><title>Thread : LocalLLaMA</title></head><body>
+    <div id="siteTable">
+      <div class="thing id-t3_xyz link" data-score="99" data-author="bob" data-subreddit="LocalLLaMA" data-comments-count="2" data-url="https://www.reddit.com/r/LocalLLaMA/comments/xyz/t/">
+        <a class="title may-blank">Quantization Findings</a>
+        <div class="expando"><div class="md"><p>See <a href="https://github.com/org/q">repo</a>.</p></div></div>
+      </div>
+    </div>
+    <div class="commentarea">
+      <div class="thing comment" data-author="carol">
+        <p class="tagline"><a class="author">carol</a> <span class="score unvoted">15 points</span></p>
+        <div class="usertext-body"><div class="md"><p>Great benchmark!</p></div></div>
+      </div>
+    </div></body></html>"""
+
+    def fake_old_html_get(url, **kw):
+        if url.endswith(".json") or url.endswith(".rss"):
+            raise RuntimeError("403 Forbidden")
+        if "/comments/" in url:
+            return 200, url, old_thread_html
+        return 200, url, old_sub_html
+
+    monkeypatch.setattr(reddit_mod, "http_get", fake_old_html_get)
+    res_old_sub = rd.fetch("https://www.reddit.com/r/Python/top/")
+    assert res_old_sub.extraction_quality == "medium"
+    assert res_old_sub.metadata["via"] == "old-reddit-html"
+    assert "Python 3.14 Free-Threading Notes" in res_old_sub.content_blocks[0]["text"]
+
+    res_old_thread = rd.fetch("https://www.reddit.com/r/LocalLLaMA/comments/xyz/t/")
+    assert res_old_thread.extraction_quality == "high"
+    assert res_old_thread.metadata["via"] == "old-reddit-html"
+    assert res_old_thread.metadata["comment_count"] == 1
+    assert "Great benchmark!" in res_old_thread.content_blocks[1]["text"]
+
+    assert rd._parse_old_reddit_html("<html><title>Blocked</title><body></body></html>", "https://www.reddit.com/r/Python/top/", 10) is None
+    assert rd._parse_old_reddit_html("<html><title>Welcome to Reddit</title><body></body></html>", "https://www.reddit.com/r/Python/top/", 10) is None
+
+    # 3. Arctic Shift /api/comments/tree + PullPush secondary fallback
+    monkeypatch.delenv("KMM_REDDIT_COOKIE_FILE", raising=False)
+
+    def fake_tree_and_pullpush(url, **kw):
+        if "arctic-shift.photon-reddit.com/api/posts/ids" in url:
+            return 200, url, json.dumps({"data": [{"title": "Tree Post", "author": "op1", "subreddit": "LocalLLaMA", "selftext": "Body", "score": 10, "num_comments": 2}]})
+        if "arctic-shift.photon-reddit.com/api/comments/tree" in url:
+            return 200, url, json.dumps({
+                "data": [{
+                    "author": "c1",
+                    "body": "Top reply",
+                    "score": 9,
+                    "replies": [{"author": "c2", "body": "Nested reply", "score": 4, "replies": []}],
+                }]
+            })
+        if "arctic-shift.photon-reddit.com/api/posts/search" in url:
+            raise RuntimeError("500 Technical difficulties")
+        if "api.pullpush.io/reddit/search/submission" in url:
+            return 200, url, json.dumps({
+                "data": [{"title": "PullPush Recovered Post", "author": "pp1", "score": 77, "permalink": "/r/Python/comments/pp1/x/", "url": "https://www.python.org/"}]
+            })
+        raise RuntimeError("403 Blocked")
+
+    monkeypatch.setattr(reddit_mod, "http_get", fake_tree_and_pullpush)
+    res_tree = rd.fetch("https://www.reddit.com/r/LocalLLaMA/comments/tree1/t/")
+    assert res_tree.extraction_quality == "high"
+    assert res_tree.metadata["comment_count"] == 2
+    assert "Nested reply" in res_tree.content_blocks[2]["text"]
+
+    res_pp = rd.fetch("https://www.reddit.com/r/Python/top/")
+    assert res_pp.extraction_quality == "medium"
+    assert res_pp.metadata["via"] == "pullpush-subreddit"
+    assert "PullPush Recovered Post" in res_pp.content_blocks[0]["text"]
+
+    # 4. OAuth2 client_credentials path
+    reddit_mod._OAUTH_CACHE.clear()
+    monkeypatch.setenv("REDDIT_CLIENT_ID", "cid123")
+    monkeypatch.setenv("REDDIT_CLIENT_SECRET", "csec123")
+    monkeypatch.setattr(reddit_mod, "_post_reddit_oauth_token", lambda cid, csec, ua, px: ("tok_abc", time.time() + 3600))
+    seen_oauth = []
+
+    def fake_oauth_get(url, **kw):
+        seen_oauth.append((url, kw.get("headers", {}).get("Authorization")))
+        return 200, url, json.dumps(listing_payload)
+
+    monkeypatch.setattr(reddit_mod, "http_get", fake_oauth_get)
+    res_oauth = rd.fetch("https://www.reddit.com/r/Python/top/")
+    assert res_oauth.extraction_quality == "medium"
+    assert res_oauth.metadata["via"] == "oauth-subreddit"
+    assert seen_oauth == [("https://oauth.reddit.com/r/Python/top.json?limit=30", "Bearer tok_abc")]
+    reddit_mod._OAUTH_CACHE.clear()
