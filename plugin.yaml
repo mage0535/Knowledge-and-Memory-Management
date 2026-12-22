@@ -1,7 +1,7 @@
 # Plugin Manifest
 name: "Knowledge and Memory Management"
-version: "0.2.0"
-description: "知识采集、笔记/RAG管理、云盘同步插件"
+version: "0.3.0"
+description: "全模态知识采集、引用展开、结构化笔记生成、RAG检索与云盘同步插件"
 author: "Knowledge-Memory-Project"
 license: "MIT"
 

@@ -23,8 +23,9 @@ class WechatAdapter(ChannelAdapter):
         url = url_or_id.replace("wechat:", "")
         try:
             resp = requests.get(url, timeout=20, headers={
-                "User-Agent": "KMM/0.1.0",
+                "User-Agent": "Mozilla/5.0 (X11; Linux x86_64; rv:134.0) Gecko/20100101 Firefox/134.0",
                 "Accept": "text/html,application/xhtml+xml",
+                "Referer": "https://mp.weixin.qq.com/",
             })
             resp.raise_for_status()
         except Exception as exc:
@@ -46,6 +47,13 @@ class WechatAdapter(ChannelAdapter):
         author = (author_elem.get_text(strip=True) if author_elem else "") or ""
         published_at = (date_elem.get_text(strip=True) if date_elem else "") or ""
         body = content_elem.get_text("\n", strip=True) if content_elem else ""
+
+        outbound_links = []
+        if content_elem:
+            for a in content_elem.find_all("a", href=True):
+                href = str(a.get("href") or "").strip()
+                if href.startswith(("http://", "https://")):
+                    outbound_links.append({"url": href, "text": a.get_text(" ", strip=True)[:120]})
 
         blocks = [{
             "type": "text",
@@ -71,6 +79,7 @@ class WechatAdapter(ChannelAdapter):
             content_blocks=blocks,
             image_assets=images,
             extraction_quality="high" if body else "low",
+            metadata={"outbound_links": outbound_links[:25]},
         )
 
 

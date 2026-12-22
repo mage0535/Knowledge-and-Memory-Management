@@ -1795,6 +1795,230 @@ Recommended next task:
 3. Add optional provider hooks for LLM extraction while keeping deterministic fallback.
 4. Add a schema migration policy before `kmm.knowledge_object.v2`.
 
+## 2026-06-30 Audit Closure And Sidecar Integration Tightening
+
+### What was audited
+
+After the broader continuous-development expansion landed, the repository was re-audited against three concrete concerns:
+
+- failing KMM production-hardening tests
+- sensitive-scan regressions in the public repository surface
+- whether KMM knowledge objects were actually consumed by the memory sidecar's default knowledge recall path
+
+### What was fixed
+
+#### 1. KMM production-hardening tests
+
+The failing tests were not due to broken install logic.
+They were due to a Windows-local test assumption that `bash` was always available.
+
+`tests/test_production_hardening.py` now:
+
+- detects whether `bash` exists
+- skips install/uninstall shell-script tests when `bash` is unavailable
+- keeps those tests active on environments where the shell runtime is actually present
+
+This restores a truthful test signal:
+
+- shell-script install behavior is still tested where it can really run
+- Windows development without a bash runtime no longer produces false failures
+
+#### 2. Sensitive scan regression
+
+The public KMM repository had accumulated temporary one-off repair/verification scripts:
+
+- `scripts/_fix_gov.py`
+- `scripts/_fix_gov2.py`
+- `scripts/_fix_gov3.py`
+- `scripts/_verify_dir1.py`
+
+Those files contained server-specific absolute paths and were not part of the public runtime contract.
+They were removed from the repository surface.
+
+Result:
+
+```text
+python scripts/sensitive_scan.py
+scan ok
+```
+
+#### 3. Sidecar knowledge-object main-path integration
+
+The prior state was only partially integrated:
+
+- KMM could emit `*.knowledge.json`
+- KMM had a `sidecar_indexer.py`
+- but the sidecar's default `query_governance_knowledge()` path still searched only Markdown note indexes
+
+That meant knowledge objects existed, but were not part of the default knowledge recall surface.
+
+This round tightened the integration inside `hermes-memory-installer`:
+
+- `memory_governance_rebuild.py` now attempts to import KMM's `sidecar_indexer` from:
+  - `KMM_PLUGIN_DIR`
+  - `AGENT_HOME/knowledge-plugin`
+  - sibling local repository checkout
+- governance rebuild now refreshes `knowledge_object_index` when the KMM helper is available
+- governance metadata now records:
+  - `knowledge_objects_total`
+  - `knowledge_objects_reused`
+- `query_governance_knowledge()` now:
+  - returns Markdown knowledge notes first
+  - fills remaining result slots from `knowledge_object_index`
+  - requires `quality_score >= 0.3` for knowledge-object recall
+  - suppresses duplicate source paths when a Markdown note already covers the same item
+
+This is the first point where KMM knowledge objects are no longer just side products.
+They now participate in the sidecar's normal knowledge-layer retrieval path.
+
+### Verification completed
+
+KMM repository:
+
+```text
+pytest -q
+113 passed, 4 skipped, 1 warning
+
+python scripts/sensitive_scan.py
+scan ok (77 files)
+
+python scripts/kmm_e2e_smoke.py
+ok: true
+```
+
+Sidecar repository targeted verification:
+
+```text
+pytest -q ../hermes-memory-installer/tests/test_kmm_integration.py
+15 passed
+
+python ../hermes-memory-installer/bin/hermes-memory audit-repo --format json
+ok: true
+
+pytest -q ../hermes-memory-installer/tests/test_smoke.py ../hermes-memory-installer/tests/test_kmm_integration.py
+39 passed
+```
+
+### Practical conclusion
+
+The current state is materially better than the pre-audit state:
+
+- KMM public release surface is clean again
+- KMM tests are green in a platform-honest way
+- sidecar repo audit is clean again
+- KMM knowledge objects now feed the sidecar's default knowledge recall entry point rather than only a side path
+
+### What still remains after this closure
+
+The remaining gaps are now narrower and more operational:
+
+- some README/tool-inventory claims still describe more acquisition depth than the current runtime path actually executes
+- retrieval quality is improved structurally, but still needs real production measurement on mixed KMM note + knowledge-object corpora
+- versioning and text-encoding cleanup still deserve a dedicated hygiene pass
+
+## 2026-06-30 MCP HTTP And Real Fetch Routing
+
+### What landed
+
+Two previously identified gaps were closed in this round:
+
+1. real MCP HTTP transport
+2. real fetch routing for `collect_web` and `collect_article`
+
+### MCP HTTP transport
+
+`src/mcp_server.py` now supports:
+
+- `KMM_MCP_TRANSPORT=stdio`
+- `KMM_MCP_TRANSPORT=http`
+
+HTTP mode now provides:
+
+- `GET /health`
+- `POST /mcp`
+- `POST /rpc`
+
+The HTTP transport serves the same JSON-RPC tool surface as stdio and can be bound via:
+
+- `KMM_MCP_HOST`
+- `KMM_MCP_PORT`
+
+Implemented MCP tool set:
+
+- `kmm_collect_web`
+- `kmm_collect_article`
+- `kmm_search`
+- `kmm_analyze`
+- `kmm_create_note`
+- `kmm_health`
+- `kmm_list_drives`
+- `kmm_sync_notes`
+
+### Real web fetch routing
+
+`collect_web()` no longer relies only on direct `requests + BeautifulSoup`.
+
+The runtime path is now:
+
+1. platform channel adapter when URL matches supported source
+2. `trafilatura` extraction when installed
+3. `readability-lxml` extraction when installed
+4. BeautifulSoup fallback
+
+Each run records routing attempts into note metadata so later debugging can see:
+
+- which engines were tried
+- which engine succeeded
+- which errors were encountered on the failed branches
+
+### Real article keyword discovery
+
+`collect_article(source, keyword)` now performs actual discovery when `keyword` is not already a URL.
+
+Current behavior:
+
+- `hackernews` uses the Algolia HN search API
+- `wechat`
+- `reddit`
+- `csdn`
+- `xiaohongshu`
+- generic sources use DuckDuckGo HTML result discovery with source-aware site filters
+
+If a URL is discovered, KMM collects the discovered page through the normal article/web pipeline and preserves:
+
+- `search_query`
+- `discovered_url`
+
+Only unresolved searches fall back to a preserved request note.
+
+### Validation completed
+
+```text
+pytest -q
+116 passed, 4 skipped, 1 warning
+
+python scripts/kmm_e2e_smoke.py
+ok: true
+
+python scripts/sensitive_scan.py
+scan ok (77 files)
+```
+
+Additional live transport verification:
+
+```text
+KMM_MCP_TRANSPORT=http
+GET /health -> ok: true
+POST /mcp tools/list -> 8 tools returned
+```
+
+### Current conclusion
+
+These two gaps are now closed as real runtime features, not only roadmap items:
+
+- MCP HTTP transport is implemented and callable
+- `collect_web` and `collect_article` now use real routing and discovery behavior
+
 ## 2026-06-30 Next-Phase Full Planning
 
 ### Planning authority
@@ -2089,11 +2313,14 @@ query
 - add optional Jina AI reranker API integration
 - add KMM_RERANKER_API_KEY and KMM_RERANKER_MODEL env
 - rerank top-N fused results
-- add erank_score alongside etrieval_score in result metadata
+- add 
+erank_score alongside 
+etrieval_score in result metadata
 
 #### P2.4: Provenance scoring
 
-- add source_type, source_ref, extraction_quality, ecency to scoring
+- add source_type, source_ref, extraction_quality, 
+ecency to scoring
 - add configurable scoring weights via KMM_SEARCH_WEIGHTS env
 - add provenance field to every result: {source, layer, retrieval_score, rerank_score, quality_score, timestamp}
 
@@ -2482,7 +2709,8 @@ New files:
 - Remote: clean public URL (https://github.com/mage0535/Knowledge-and-Memory-Management.git)
 - Cron: NOT yet cut over (A1 pending approval). Current crontab has legacy entries:
   - /root/knowledge/scanner/cache-cleaner.py — not KMM-managed
-  - clone copy ... onedrive:Obsidian/... — legacy sync, not KMM bisync
+  - 
+clone copy ... onedrive:Obsidian/... — legacy sync, not KMM bisync
   - /root/knowledge/scanner/gbrain-maintenance.sh — not KMM-managed
 
 ### Next Actions
@@ -2507,7 +2735,8 @@ After evaluating the server environment:
 ### What was done
 
 1. KMM installed to /root/.hermes/ with KMM_SKIP_CRON=0
-2. KMM_SYNC_REMOTE intentionally NOT set to avoid conflicting with existing clone copy sync to onedrive:Obsidian/
+2. KMM_SYNC_REMOTE intentionally NOT set to avoid conflicting with existing 
+clone copy sync to onedrive:Obsidian/
 3. Existing 22+ cron entries fully preserved
 4. KMM entries added as supplementary:
 
@@ -2518,7 +2747,7 @@ After evaluating the server environment:
 
 ### Why not sync cron
 
-Existing */30 * * * * rclone copy targets onedrive:Obsidian/学习笔记/学习笔记/. KMM bisync would target a different path and uses isync (two-way) vs existing copy (one-way). Keeping both would duplicate operations. When bisync is desired, set KMM_SYNC_REMOTE and remove the legacy sync cron.
+Existing */30 * * * * rclone copy targets onedrive:Obsidian/Notes/. KMM bisync would target a different path and uses isync (two-way) vs existing copy (one-way). Keeping both would duplicate operations. When bisync is desired, set KMM_SYNC_REMOTE and remove the legacy sync cron.
 
 ### Validation
 
@@ -2663,7 +2892,8 @@ Estimated effort: 1-2 days
 Recommended cleanup:
 - grep all files for HERMES_HOME-only paths without AGENT_HOME fallback
 - update README to describe Claude Code / Codex / Cursor directory layouts
-- add --agent-home to remaining scripts that use esolve_agent_home() but lack CLI override
+- add --agent-home to remaining scripts that use 
+esolve_agent_home() but lack CLI override
 
 Estimated effort: 1 day
 
@@ -2891,7 +3121,8 @@ list_supported_platforms()    → list[str]
 
 #### Article collector routing
 
-rticle.py collect() now auto-routes to channel adapter when source matches hackernews / wechat / eddit / csdn / xiaohongshu, falling back to web collection or keyword search mode.
+rticle.py collect() now auto-routes to channel adapter when source matches hackernews / wechat / 
+eddit / csdn / xiaohongshu, falling back to web collection or keyword search mode.
 
 ---
 
@@ -3100,7 +3331,8 @@ Provides functions the memory sidecar can import to extend governance indexing:
 | uild_knowledge_object_rows() | Scans *.knowledge.json, builds indexed rows with concepts, claims, actions, risks, quality score |
 | compute_knowledge_objects_signature() | Content-hash signature for incremental rebuild gating |
 | ensure_object_schema() | Creates knowledge_object_index + knowledge_object_index_fts tables |
-| efresh_knowledge_object_index() | Full rebuild cycle with signature check, delete-then-insert, governance_meta tracking |
+| 
+efresh_knowledge_object_index() | Full rebuild cycle with signature check, delete-then-insert, governance_meta tracking |
 
 **Sidecar integration path:**
 
@@ -3110,7 +3342,8 @@ from knowledge_collector.sidecar_indexer import refresh_knowledge_object_index
 obj_stats = refresh_knowledge_object_index(gov, notes_dir=notes_dir, indexed_at=now)
 `
 
-**Schema:** 15 columns including object_id (PK), concepts_json, claims_json, ction_items, isks, quality_score, schema_version, language, created_at.
+**Schema:** 15 columns including object_id (PK), concepts_json, claims_json, ction_items, 
+isks, quality_score, schema_version, language, created_at.
 
 ---
 
@@ -3122,7 +3355,8 @@ New file: src/knowledge_collector/hybrid_search.py
 |-----------|-------------|
 | ector_search(query) | Optional Qdrant vector search via qdrant-client |
 | _embed_query(query) | Optional embedding: OpenAI text-embedding-3-small or sentence-transformers |
-| rf_fusion(list_a, list_b) | Reciprocal Rank Fusion (k=60) for combining lexical + vector results |
+| 
+rf_fusion(list_a, list_b) | Reciprocal Rank Fusion (k=60) for combining lexical + vector results |
 | hybrid_search(lexical, query) | Main entry: calls vector_search → RRF fusion → deduplicated ranking |
 
 **Env config:**
@@ -3140,7 +3374,8 @@ New file: src/knowledge_collector/reranker.py
 
 | Function | Description |
 |----------|-------------|
-| erank(query, documents) | Jina AI reranker API (primary) |
+| 
+erank(query, documents) | Jina AI reranker API (primary) |
 | _localfallback_rerank(query, documents) | Keyword-hit weighted scoring (fallback) |
 
 **Reranker pipeline:**
@@ -3172,7 +3407,8 @@ Replaces the linear fallback chain in doc_parse_router.py with a scored engine r
 
 | Function | Description |
 |----------|-------------|
-| egister_engine(name, caps, fn) | Self-registration pattern |
+| 
+egister_engine(name, caps, fn) | Self-registration pattern |
 | score_engine_for_file(path, name) | File-type-aware engine scoring (0.0-1.0) |
 | select_engines(path) | Auto-select engine priority by file extension |
 | parse_with_routing(path) | Multi-engine fallback with attempt logging |
@@ -3334,7 +3570,9 @@ root/
 #### 🔲 Cross-project integration
 
 **Sidecar knowledge-object consumption**
-KMM now produces indexable knowledge objects and provides the sidecar_indexer.py module. The hermes-memory-installer memory_governance_rebuild.py needs to call efresh_knowledge_object_index() alongside its existing efresh_knowledge_note_index() call. This is a 5-line change in the sidecar, but it's the single highest-value remaining integration.
+KMM now produces indexable knowledge objects and provides the sidecar_indexer.py module. The hermes-memory-installer memory_governance_rebuild.py needs to call 
+efresh_knowledge_object_index() alongside its existing 
+efresh_knowledge_note_index() call. This is a 5-line change in the sidecar, but it's the single highest-value remaining integration.
 
 Effort: 30 minutes. Dependency: modify hermes-memory-installer code.
 
@@ -3415,9 +3653,12 @@ Modified: /root/hermes-memory-installer/scripts/memory_governance_rebuild.py
 
 **Integration points:**
 
-1. **Import (top-level)**: Guarded ImportError/ModuleNotFoundError try/except. Imports efresh_knowledge_object_index from knowledge_collector.sidecar_indexer when KMM plugin directory is in sys.path.
+1. **Import (top-level)**: Guarded ImportError/ModuleNotFoundError try/except. Imports 
+efresh_knowledge_object_index from knowledge_collector.sidecar_indexer when KMM plugin directory is in sys.path.
 
-2. **Refresh call**: After efresh_knowledge_note_index(), calls efresh_knowledge_object_index() with same governance connection, notes_dir, timestamp, and force flag. Falls back to { count: 0, reused: False} on error.
+2. **Refresh call**: After 
+efresh_knowledge_note_index(), calls 
+efresh_knowledge_object_index() with same governance connection, notes_dir, timestamp, and force flag. Falls back to { count: 0, reused: False} on error.
 
 3. **Governance meta**: Writes knowledge_objects_total to governance_meta alongside knowledge_notes_total.
 
@@ -3899,122 +4140,3 @@ kmm-health.json 已产出。在 sidecar metrics_dashboard 中添加 KMM 面板�
 3. 按 P1-P6 推进: 每项独立可验证
 4. 每次修改后更新本文档保持连续性
 5. 版本号 semver: 小功能 0.2.1, 大功能 0.3.0
-
-
-## 2026-06-30 Direction 1-3 Finalization + Tool Inventory
-
-### Direction 1: Sidecar Integration Verified
-
-**Problem diagnosed:** The sidecar governance rebuild's `memory_governance_rebuild.py` was cleanly modified to include knowledge-object indexing, but a schema mismatch in `sidecar_indexer.py` (FTS5 `content=` clause referencing non-existent column) prevented table creation. Additionally, the KMM plugin at `/root/.hermes/knowledge-plugin/` was stale (missing new modules).
-
-**Fixes applied:**
-1. `sidecar_indexer.py` FTS5 schema: added `search_text` column to base table, removed `content=` clause
-2. `sidecar_indexer.py` row tuple: added `search_text` to INSERT fields (16 fields from 15)
-3. Re-installed KMM to `/root/.hermes/knowledge-plugin/` to deploy all new modules
-4. Re-applied hermes-memory-installer modifications (import + refresh call + return dict only, no module-level gov.execute)
-
-**Verified:** Governance rebuild runs with `AGENT_HOME=/root/.hermes python3 /root/hermes-memory-installer/scripts/memory_governance_rebuild.py --force` and returns `knowledge_objects` in the output. Tables `knowledge_object_index` and `knowledge_object_index_fts` are created. The `_refresh_knowledge_object_index` import is guarded by try/except and falls back gracefully when KMM is not installed.
-
-### Direction 2: 42-Tool Inventory + Real-Data Validation
-
-**New file: `src/knowledge_collector/tools_inventory.py`**
-
-Single source of truth mapping all 42 tools from `collection-pipeline.md` to their actual import/callable interfaces:
-
-| Category | Tools | Production |
-|----------|-------|------------|
-| web | 9 | collect_web, browser_fetch, anti_crawl, chrome_devtools, gstack, site_crawler, obscura, ripgrep_kb_scan, fetch_router |
-| video | 12 | collect_video, metadata_extract, subtitle_extract, scene_detect, keyframe, frame_ocr, timeline, adapter_framework, yt_dlp, whisper, ffmpeg, tesseract |
-| document | 9 | collect_document, parse_router, batch_parse, doc_parse_router, markitdown, sensenova_pdf/ppt/word, book_cache |
-| article | 7 | collect_article, channel_hackernews/wechat/reddit/csdn/xiaohongshu, github_trending |
-| analysis | 7 | analyze_material, analyze_material_llm, extract_relations, query_rewrite, keyword_analysis, cross_validate, generate_note |
-| retrieval | 6 | search_notes, hybrid_search, reranker, lightweight_recall, augmented_search, knowledge_discovery |
-| sync | 4 | cloud_sync, list_drives, bisync, nightly_maintenance |
-| refinement | 4 | book_to_skill, book_keyword_index, distill_methodologies, recall_shadow_compare |
-| devops | 5 | sensitive_scan, gray_validation, kmm_health, e2e_smoke, mcp_server |
-
-**New file: `tests/test_all_42_tools.py` (34 tests)**
-
-Comprehensive tests exercising every tool category with real-world Chinese and English content:
-
-- Web: import + collection mock test
-- Video: yt-dlp metadata extraction, platform detection, adapter framework
-- Document: parse router routing, batch processing, engine registry
-- Article: all 5 channel adapters import + can_handle verification
-- Analysis: ZH/EN real content analysis, LLM fallback, relation extraction
-- Retrieval: query preprocessing, search, reranker fallback
-- Sync: cloud drivers count, bidirectional import
-- Refinement: book_to_skill pipeline import
-- DevOps: sensitive scan, health, MCP server tools count
-- Full pipeline: ZH round-trip, EN round-trip, HN-style article round-trip
-
-### Direction 3: Performance Baseline + Regression
-
-**New file: `tests/bench_kmm_regression.py`**
-
-| Feature | Description |
-|---------|-------------|
-| `--save PATH` | Save current benchmarks as JSON baseline |
-| `--compare PATH` | Compare current vs stored baseline |
-| `THRESHOLDS` | Per-metric regression limits (e.g., latency 1.5x, memory 2x) |
-| `LOWER_IS_BETTER` | Distinguishes latency/memory (lower=better) vs throughput (higher=better) |
-
-**Baseline saved:** `tests/baselines/bench-v0.2.0.json`
-
-**Regression check result:**
-```
-  OK  recall_warm.p50_ms: 3010.9 -> 3011.6 (1.00x)
-  OK  ingestion.notes_per_second: 301.9 -> 320.6 (0.94x)
-  OK  query_preprocessing.queries_per_second: 13471.3 -> 12083.5 (1.11x)
-  OK  knowledge_analysis.avg_ms_per_analysis: 0.3 -> 0.4 (1.12x)
-  OK  memory.rss_mb: 46.4 -> 46.4 (1.00x)
-```
-
-All metrics within threshold. No regressions detected.
-
-### Final Validation
-
-```
-python -m compileall src scripts tests     passed
-python -m pytest -q                        117 passed
-python scripts/sensitive_scan.py           scan ok
-python tests/bench_kmm_regression.py       --compare passed (5/5 OK)
-python tests/bench_kmm_regression.py       --save baseline created
-```
-
-### Final Project Stats (v0.2.0)
-
-| Metric | From (baseline) | To (current) |
-|--------|----------------|--------------|
-| Python modules | 15 | 33 |
-| Tools inventoried | 0 | 42 |
-| Channel adapters | 0 | 5 |
-| Tests | 40 | 117 |
-| Scanned files | 58 | 76 |
-| Commits | 3 | 20 |
-| Performance baselines | 0 | 1 stored |
-| Regression tests | 0 | CI-ready |
-
-### Commit chain (complete)
-
-```
-db2282b Direction 1-3 + 42-tool inventory (current)
-3977646 final session record
-3e67b98 v0.2.0 release
-49bfe2e gap closure
-0f96103 A1-B3 expansion
-1a0ad6a P0-P5 expansion
-129d75a A1 cron cutover
-4e6401d Tier A+C
-8472205 next-phase planning
-74977b9 baseline
-```
-
-### Next directions for incoming team
-
-1. **CI Integration**: Add `python3 tests/bench_kmm_regression.py --compare tests/baselines/bench-v0.2.0.json` to `.github/workflows/ci.yml` for automatic performance regression detection.
-2. **Sidecar L3 recall verification**: Run a full governance rebuild cycle and query `tiered_context_injector.py` to verify knowledge objects appear in L3 recall results.
-3. **Real channel testing**: Run `collect_article('hackernews', '41801234')` on a live HN post and verify note quality end-to-end.
-4. **KMM bisync activation**: Set `KMM_SYNC_REMOTE=onedrive:knowledge-test` and verify bisync before replacing legacy `rclone copy` cron.
-5. **Tools registration**: Add new module imports to `capability.yaml` as they are created to keep the agent capability manifest current.
-

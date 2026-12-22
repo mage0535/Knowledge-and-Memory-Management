@@ -1,35 +1,31 @@
-"""
-Notes & RAG Manager — 笔记和 RAG 知识库管理
-
-管理个人/部门/公司三级知识域，与 gbrain + Hindsight 集成。
-"""
+"""Notes & RAG Manager — structured domain/category retrieval, state DB, Hindsight, gbrain."""
 
 from __future__ import annotations
 
-from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor
+import json
 import os
 import re
 import sqlite3
+import subprocess
 from urllib.error import URLError
 from urllib.request import Request, urlopen
-import json
-import subprocess
 
 from cloud_sync import CloudSyncEngine
-from runtime_support import resolve_agent_home, resolve_notes_root
 from knowledge_collector.note_generator import generate_note
 from knowledge_collector.query_rewrite import preprocess_query
+from runtime_support import resolve_agent_home, resolve_notes_root
+
 
 class NotesRAGManager:
     """笔记与 RAG 管理器"""
-    
+
     KNOWLEDGE_DOMAINS = {
         "personal": {"path": "notes/personal", "access": "private"},
         "shared": {"path": "notes/shared", "access": "team"},
         "archive": {"path": "notes/archive", "access": "readonly"},
     }
-    
+
     def create_note(self, title, content, domain="personal", tags=None):
         """创建笔记并自动索引"""
         return generate_note(
@@ -42,10 +38,10 @@ class NotesRAGManager:
             template="note",
             note_title=title,
         )
-    
+
     def search(self, query, domains=None):
         """跨域检索笔记，融合本地笔记、state.db 和可选外部记忆层。"""
-        qinfo = preprocess_query(query)
+        _qinfo = preprocess_query(query)
 
         with ThreadPoolExecutor(max_workers=4) as executor:
             futures = [
@@ -68,12 +64,14 @@ class NotesRAGManager:
 
         try:
             from knowledge_collector.hybrid_search import hybrid_search
+
             fused = hybrid_search(fused, query, limit=max(len(fused), 10))
         except ImportError:
             pass
 
         try:
             from knowledge_collector.reranker import rerank
+
             fused[:20] = rerank(query, fused[:20])
         except ImportError:
             pass
@@ -81,33 +79,68 @@ class NotesRAGManager:
         return fused
 
     def _search_local_markdown(self, query, domains=None):
-        """跨域检索 Markdown 笔记。"""
-        domains = list(domains or self.KNOWLEDGE_DOMAINS.keys())
-        roots = []
+        """跨域/跨分类检索本地 Markdown 笔记（支持全目录和分词匹配）。"""
         notes_root = resolve_notes_root()
-        for domain in domains:
-            roots.append(notes_root / domain)
+        if not notes_root.exists():
+            return []
+
+        roots = []
+        if domains:
+            for domain in domains:
+                roots.append(notes_root / domain)
+        else:
+            roots.append(notes_root)
+
+        qinfo = preprocess_query(query)
+        tokens = [t.lower() for t in (qinfo.get("tokens") or []) if len(t) >= 2]
+        phrase_pattern = re.compile(re.escape(query), re.IGNORECASE) if query.strip() else None
+
         results = []
-        pattern = re.compile(re.escape(query), re.IGNORECASE)
+        seen_paths = set()
         for root in roots:
             if not root.exists():
                 continue
             for path in sorted(root.rglob("*.md")):
-                text = path.read_text(encoding="utf-8", errors="replace")
-                match = pattern.search(text)
-                if not match:
+                if any(part.startswith(".") for part in path.parts):
                     continue
-                start = max(0, match.start() - 80)
-                end = min(len(text), match.end() + 120)
+                if path in seen_paths:
+                    continue
+                seen_paths.add(path)
+                text = path.read_text(encoding="utf-8", errors="replace")
+                text_lower = text.lower()
+                title_lower = path.stem.lower()
+                match = phrase_pattern.search(text) if phrase_pattern else None
+                token_hits = sum(1 for tok in tokens if tok in text_lower or tok in title_lower)
+
+                if not match and (not tokens or token_hits == 0):
+                    continue
+
+                if match:
+                    start = max(0, match.start() - 80)
+                    end = min(len(text), match.end() + 120)
+                    snippet = text[start:end].strip()
+                    score = 1.0
+                else:
+                    ratio = token_hits / max(len(tokens), 1)
+                    if ratio < 0.5 and token_hits < 2 and tokens[0] not in title_lower:
+                        continue
+                    first_tok = next((tok for tok in tokens if tok in text_lower), tokens[0])
+                    idx = text_lower.find(first_tok)
+                    start = max(0, idx - 80) if idx >= 0 else 0
+                    end = min(len(text), start + 220)
+                    snippet = text[start:end].strip()
+                    score = round(0.65 + 0.3 * ratio, 3)
+
                 results.append(
                     {
                         "title": path.stem,
-                        "content": text[start:end].strip(),
-                        "score": 1.0,
+                        "content": snippet,
+                        "score": score,
                         "url": str(path),
                         "source": "local_note",
                     }
                 )
+        results.sort(key=lambda item: item["score"], reverse=True)
         return results
 
     def _search_state_db(self, query: str) -> list[dict]:
@@ -224,7 +257,11 @@ class NotesRAGManager:
         engine = CloudSyncEngine()
         remote_name, _, remote_path = remote.partition(":")
         result = engine.sync_to(str(resolve_notes_root()), remote_name, remote_path or "notes")
-        return {"status": "ok" if result.returncode == 0 else "error", "returncode": result.returncode}
+        return {
+            "status": "ok" if result.returncode == 0 else "error",
+            "returncode": result.returncode,
+            "stderr": getattr(result, "stderr", "")[:300],
+        }
 
 
 def create_note(title, content, domain="personal", tags=None):

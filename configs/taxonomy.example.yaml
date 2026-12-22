@@ -1,0 +1,104 @@
+# Default public taxonomy configuration for KMM (v0.3.0)
+# Override path via KMM_TAXONOMY_FILE for workspace-specific categories.
+
+version: 1
+fallback_category: Other
+confidence_threshold: 0.7
+
+categories:
+  - name: Technology
+    aliases: ["tech", "ai", "engineering", "software", "dev"]
+    keywords:
+      - ai
+      - agent
+      - llm
+      - rag
+      - python
+      - architecture
+      - software
+      - coding
+      - api
+      - database
+      - mcp
+      - cloud
+      - algorithm
+      - model
+      - 人工智能
+      - 大模型
+      - 架构
+      - 开发
+      - 算法
+      - 技术
+      - 智能体
+      - 知识图谱
+  - name: Society
+    aliases: ["social", "culture", "workplace", "psychology", "communication"]
+    keywords:
+      - society
+      - culture
+      - psychology
+      - communication
+      - relationship
+      - workplace
+      - education
+      - career
+      - 社会
+      - 心理学
+      - 沟通
+      - 职场
+      - 人际
+      - 认知
+      - 教育
+  - name: Art
+    aliases: ["design", "visual", "film", "creative", "media"]
+    keywords:
+      - art
+      - design
+      - visual
+      - photography
+      - film
+      - aesthetic
+      - illustration
+      - 艺术
+      - 设计
+      - 美学
+      - 视觉
+      - 摄影
+      - 影视
+      - 创作
+  - name: Music
+    aliases: ["audio", "sound", "composition", "music"]
+    keywords:
+      - music
+      - audio
+      - composition
+      - melody
+      - rhythm
+      - arrangement
+      - synthesis
+      - 音乐
+      - 作曲
+      - 编曲
+      - 乐理
+      - 音频
+      - 声学
+  - name: Finance
+    aliases: ["business", "economics", "investment", "market"]
+    keywords:
+      - finance
+      - business
+      - investment
+      - stock
+      - market
+      - economics
+      - revenue
+      - valuation
+      - 财经
+      - 商业
+      - 投资
+      - 经济
+      - 财报
+      - 股市
+  - name: Other
+    aliases: ["misc", "general", "uncategorized"]
+    keywords: []

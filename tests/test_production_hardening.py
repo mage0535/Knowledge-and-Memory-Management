@@ -3,21 +3,47 @@
 from __future__ import annotations
 
 from pathlib import Path
+import os
+import shutil
 import subprocess
 import sys
 
+import pytest
+
 REPO = Path(__file__).resolve().parent.parent
+
+
+def _require_bash() -> str:
+    bash_bin = shutil.which("bash")
+    if not bash_bin:
+        pytest.skip("bash is unavailable in this environment")
+    return bash_bin
+
+
+def _run_script(script_name: str, agent_home: Path, *, timeout: int = 120) -> subprocess.CompletedProcess[str]:
+    bash_bin = _require_bash()
+    env = {
+        **os.environ,
+        "AGENT_HOME": str(agent_home),
+        "KMM_NONINTERACTIVE": "1",
+        "KMM_SKIP_CRON": "1",
+    }
+    if script_name == "uninstall.sh":
+        env.pop("KMM_SKIP_CRON", None)
+    return subprocess.run(
+        [bash_bin, str(REPO / script_name)],
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+        env=env,
+    )
 
 
 def test_fresh_install_deploys_all_managed_scripts(tmp_path: Path):
     agent_home = tmp_path / "agent-home"
     agent_home.mkdir()
 
-    result = subprocess.run(
-        ["bash", str(REPO / "install.sh")],
-        capture_output=True, text=True, timeout=120,
-        env={**__import__("os").environ, "AGENT_HOME": str(agent_home), "KMM_NONINTERACTIVE": "1", "KMM_SKIP_CRON": "1"},
-    )
+    result = _run_script("install.sh", agent_home)
     assert result.returncode == 0, f"install.sh failed: {result.stderr[-500:]}"
 
     scripts_dir = agent_home / "scripts"
@@ -48,11 +74,7 @@ def test_upgrade_preserves_existing_notes(tmp_path: Path):
     existing_note = notes_dir / "keep-me.md"
     existing_note.write_text("# Keep Me\n\nexisting note content\n", encoding="utf-8")
 
-    result = subprocess.run(
-        ["bash", str(REPO / "install.sh")],
-        capture_output=True, text=True, timeout=120,
-        env={**__import__("os").environ, "AGENT_HOME": str(agent_home), "KMM_NONINTERACTIVE": "1", "KMM_SKIP_CRON": "1"},
-    )
+    result = _run_script("install.sh", agent_home)
     assert result.returncode == 0, f"install failed: {result.stderr[-500:]}"
 
     assert existing_note.exists(), "existing note was deleted by upgrade"
@@ -64,22 +86,15 @@ def test_uninstall_removes_scripts_preserves_data(tmp_path: Path):
     agent_home = tmp_path / "agent-home"
     agent_home.mkdir()
 
-    subprocess.run(
-        ["bash", str(REPO / "install.sh")],
-        capture_output=True, text=True, timeout=120,
-        env={**__import__("os").environ, "AGENT_HOME": str(agent_home), "KMM_NONINTERACTIVE": "1", "KMM_SKIP_CRON": "1"},
-    )
+    install_result = _run_script("install.sh", agent_home)
+    assert install_result.returncode == 0, f"install.sh failed: {install_result.stderr[-500:]}"
 
     notes_dir = agent_home / "knowledge" / "notes" / "personal"
     notes_dir.mkdir(parents=True, exist_ok=True)
     test_note = notes_dir / "test.md"
     test_note.write_text("# Test Note\n", encoding="utf-8")
 
-    result = subprocess.run(
-        ["bash", str(REPO / "uninstall.sh")],
-        capture_output=True, text=True, timeout=60,
-        env={**__import__("os").environ, "AGENT_HOME": str(agent_home), "KMM_NONINTERACTIVE": "1"},
-    )
+    result = _run_script("uninstall.sh", agent_home, timeout=60)
     assert test_note.exists(), "note data was deleted by uninstall"
 
 
@@ -92,11 +107,8 @@ def test_install_manifest_created(tmp_path: Path):
     agent_home = tmp_path / "agent-home"
     agent_home.mkdir()
 
-    subprocess.run(
-        ["bash", str(REPO / "install.sh")],
-        capture_output=True, text=True, timeout=120,
-        env={**__import__("os").environ, "AGENT_HOME": str(agent_home), "KMM_NONINTERACTIVE": "1", "KMM_SKIP_CRON": "1"},
-    )
+    install_result = _run_script("install.sh", agent_home)
+    assert install_result.returncode == 0, f"install.sh failed: {install_result.stderr[-500:]}"
 
     manifest = agent_home / "scripts" / "kmm-install-manifest.txt"
     assert manifest.exists(), "install manifest not created"

@@ -117,16 +117,12 @@ rclone bisync /local/path remote:远程路径 --resync
 rclone mount remote: /mnt/cloud/remote --daemon
 ```
 
-## 自动同步
+## 自动同步与路径安全规则
 
-安装脚本已注册 crontab，每 30 分钟同步一次：
-
-```bash
-*/30 * * * * rclone copy ${AGENT_HOME:-$HOME/.hermes}/knowledge/notes/ onedrive:知识库/笔记/ --ignore-existing --quiet
-```
-
-可自行调整：
+1. **禁止使用无约束硬编码目标路径**：请显式设置 `KMM_SYNC_REMOTE` 和 `KMM_ALLOWED_REMOTE_PREFIXES`，避免写入错误云端目录。
+2. **推荐使用 `--update` 增量拷贝或受控 `bisync`**，避免单向 `sync` 误删远程笔记。
 
 ```bash
-crontab -e
+export KMM_ALLOWED_REMOTE_PREFIXES="onedrive:Notes"
+*/30 * * * * rclone copy ${AGENT_HOME:-$HOME/.hermes}/knowledge/notes/ "${KMM_SYNC_REMOTE:-onedrive:Notes}" --update --create-empty-src-dirs --quiet
 ```

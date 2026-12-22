@@ -1,222 +1,49 @@
-"""
-文章/内容采集 — 全工具清单
-
-覆盖微信、微博、新闻、RSS/博客等内容源的采集。
-"""
+"""Article collection with real URL discovery and channel routing."""
 
 from __future__ import annotations
 
+from html import unescape
+import json
+from urllib.parse import parse_qs, quote_plus, unquote, urlparse
+
+import requests
+from bs4 import BeautifulSoup
+
 from runtime_support import CollectionResult
 from .note_generator import generate_note
-from .web import collect_web
+from .web import collect_web, fetch_url_material
+
+
+CHANNEL_SOURCES = {"hackernews", "wechat", "reddit", "csdn", "xiaohongshu"}
+SITE_FILTERS = {
+    "wechat": "site:mp.weixin.qq.com",
+    "reddit": "site:reddit.com",
+    "csdn": "site:csdn.net",
+    "xiaohongshu": "site:xiaohongshu.com OR site:xhslink.com",
+    "hackernews": "site:news.ycombinator.com",
+}
+
 
 class ArticleCollector:
-    """文章内容采集 — 12 种采集源"""
-
-    SOURCES = {
-        # ─── 微信生态 ───
-        "wechat_article": {
-            "type": "skill",
-            "level": "⭐⭐⭐⭐⭐",
-            "description": "微信公众号文章抓取与保存",
-            "skill": "wechat-article-fetcher",
-            "features": [
-                "公众号文章全文抓取",
-                "Markdown 格式输出",
-                "图片/排版保留",
-            ],
-            "status": "已部署 · 生产中",
-        },
-        "wechat_search": {
-            "type": "skill",
-            "level": "⭐⭐⭐⭐",
-            "description": "微信搜一搜文章搜索",
-            "skill": "wechat-article-search",
-            "features": [
-                "关键词文章搜索",
-                "标题/概要/来源/时间",
-                "原文链接获取",
-            ],
-            "status": "已部署",
-        },
-        "wechat_text_intake": {
-            "type": "script",
-            "level": "⭐⭐⭐⭐",
-            "description": "微信图文统一摄入 — 验证感知式采集",
-            "script": "scripts/wechat_text_intake.py",
-            "features": [
-                "验证码自动检测与处理",
-                "opencli weixin 路由",
-                "可判定状态返回",
-            ],
-            "status": "已部署",
-        },
-
-        # ─── 微博 ───
-        "weibo": {
-            "type": "skill",
-            "level": "⭐⭐⭐⭐⭐",
-            "description": "微博内容搜索、热搜查看、用户动态及评论读取",
-            "skill": "weibo-skill",
-            "features": [
-                "热搜榜实时获取",
-                "关键词内容搜索",
-                "用户动态与评论",
-                "免账号 API（m.weibo.cn 移动端接口）",
-            ],
-            "status": "已部署 · 生产中",
-        },
-
-        # ─── 新闻 ───
-        "newsnow": {
-            "type": "script",
-            "level": "⭐⭐⭐⭐",
-            "description": "实时新闻聚合 — 多源新闻采集",
-            "script": "newsnow-aggregation (MCP 工具)",
-            "features": [
-                "多新闻源实时聚合",
-                "分类过滤",
-            ],
-            "status": "已部署 · 生产中",
-        },
-        "news_discover": {
-            "type": "skill",
-            "level": "⭐⭐⭐⭐",
-            "description": "每日新闻简报 — 全球/本地/科技/财经/体育",
-            "skill": "news-discover",
-            "features": [
-                "多类别新闻",
-                "摘要生成",
-            ],
-            "status": "已部署",
-        },
-        "tech_news": {
-            "type": "skill",
-            "level": "⭐⭐⭐⭐",
-            "description": "科技新闻聚合 — Hacker News + GitHub Trending + 多源",
-            "skill": "tech-news",
-            "features": [
-                "Hacker News 热门",
-                "GitHub Trending",
-                "中文科技日报生成",
-            ],
-            "status": "已部署",
-        },
-        "ai_news_zh": {
-            "type": "skill",
-            "level": "⭐⭐⭐⭐",
-            "description": "中文 AI 科技日报 — The Verge/Wired/TechCrunch 等英译中",
-            "skill": "ai-news-zh",
-            "features": [
-                "多英文源抓取",
-                "自动翻译为中文",
-                "Telegram 每日推送",
-            ],
-            "status": "已部署",
-        },
-
-        # ─── RSS/博客 ───
-        "blogwatcher": {
-            "type": "tool",
-            "level": "⭐⭐⭐",
-            "description": "RSS/Atom 博客监控 — 通过 blogwatcher-cli 工具",
-            "tool": "blogwatcher",
-            "features": [
-                "多 feed 订阅",
-                "增量更新检测",
-                "新内容推送",
-            ],
-            "status": "已部署",
-        },
-
-        # ─── GitHub ───
-        "github_trending": {
-            "type": "script",
-            "level": "⭐⭐⭐",
-            "description": "GitHub 热门项目采集 — 多源扫描（wangchujiang + githubcn × 2）",
-            "script": "scripts/github_trending_collector.py",
-            "features": [
-                "6 路并行采集",
-                "交叉引用去重",
-                "已有 Skill 覆盖检查",
-            ],
-            "status": "已部署 · 生产中",
-        },
-
-        # ─── 通用网络文档 ───
-        "network_doc_intake": {
-            "type": "script",
-            "level": "⭐⭐⭐⭐",
-            "description": "统一网络文档采集入口 — 微信与通用网页统一路由",
-            "script": "scripts/network_doc_intake.py",
-            "routing": [
-                "微信 → wechat_text_intake",
-                "通用 → opencli web → knowledge_fetch_router",
-            ],
-            "status": "已部署",
-        },
-        "doc_parse_router": {
-            "type": "script",
-            "level": "⭐⭐⭐⭐",
-            "description": "文档解析路由 — 多格式文档统一解析入口",
-            "script": "scripts/doc_parse_router.py",
-            "formats": [
-                "PDF (Magic-PDF/MinerU)",
-                "HTML",
-                "Markdown",
-                "Office 文档",
-            ],
-            "status": "已部署",
-        },
-    }
+    """Collect article content from direct URLs, channels, and keyword discovery."""
 
     def collect(self, source: str, keyword: str) -> CollectionResult:
-        # Route to channel adapter if registered
-        if source in ("hackernews", "wechat", "reddit", "csdn", "xiaohongshu"):
-            try:
-                from .channels import collect_from_channel
-                channel_content = collect_from_channel(source, keyword)
-                if channel_content and channel_content.content_blocks:
-                    note = generate_note(
-                        {
-                            "title": channel_content.title,
-                            "content": "\n\n".join(
-                                b.get("text", "") for b in channel_content.content_blocks
-                            ),
-                            "source_type": "article",
-                            "source_ref": channel_content.source_url,
-                            "metadata": {
-                                "source": source,
-                                "platform": channel_content.source_platform,
-                                "author": channel_content.author,
-                                "published_at": channel_content.published_at,
-                            },
-                        },
-                        template="article",
-                    )
-                    return CollectionResult(
-                        source_type="article",
-                        title=channel_content.title,
-                        content_preview=channel_content.content_blocks[0].get("text", "")[:500] if channel_content.content_blocks else "",
-                        note_path=note["note_path"],
-                        gbrain_slug=note["note_id"],
-                        metadata={"source": source, "platform": channel_content.source_platform},
-                    )
-            except ImportError:
-                pass
-
         if keyword.startswith("http://") or keyword.startswith("https://"):
-            result = collect_web(keyword, strategy="auto")
-            result.source_type = "article"
-            result.metadata["source"] = source
+            return self._collect_from_url(source, keyword)
+
+        discovered_url = self._discover_url(source, keyword)
+        if discovered_url:
+            result = self._collect_from_url(source, discovered_url)
+            result.metadata.setdefault("search_query", keyword)
+            result.metadata.setdefault("discovered_url", discovered_url)
             return result
 
         title = f"{source}: {keyword}"
         body = (
             f"Source: {source}\n"
             f"Keyword: {keyword}\n\n"
-            "This public KMM package stores the article collection request as a structured note. "
-            "Use server-side source adapters for provider-specific ingestion."
+            "No external article URL could be discovered for this query in the public runtime. "
+            "The search request was preserved as a structured note for later retry."
         )
         note = generate_note(
             {
@@ -224,7 +51,7 @@ class ArticleCollector:
                 "content": body,
                 "source_type": "article",
                 "source_ref": keyword,
-                "metadata": {"source": source},
+                "metadata": {"source": source, "discovery": "unresolved"},
             },
             template="article",
         )
@@ -234,8 +61,125 @@ class ArticleCollector:
             content_preview=body[:500],
             note_path=note["note_path"],
             gbrain_slug=note["note_id"],
-            metadata={"source": source},
+            metadata={"source": source, "discovery": "unresolved"},
         )
+
+    def _collect_from_url(self, source: str, url: str) -> CollectionResult:
+        if source in CHANNEL_SOURCES:
+            extracted = _collect_channel_material(source, url)
+            if extracted:
+                note = generate_note(
+                    {
+                        "title": extracted["title"],
+                        "content": extracted["content"],
+                        "content_blocks": extracted.get("content_blocks", []),
+                        "source_type": "article",
+                        "source_ref": url,
+                        "metadata": extracted["metadata"] | {"source": source},
+                    },
+                    template="article",
+                )
+                return CollectionResult(
+                    source_type="article",
+                    title=extracted["title"],
+                    content_preview=extracted["content"][:500],
+                    url=url,
+                    note_path=note["note_path"],
+                    gbrain_slug=note["note_id"],
+                    extractor=extracted["extractor"],
+                    metadata=extracted["metadata"] | {"source": source},
+                )
+
+        result = collect_web(url, strategy="auto")
+        result.source_type = "article"
+        result.metadata["source"] = source
+        return result
+
+    def _discover_url(self, source: str, keyword: str) -> str | None:
+        if source == "hackernews":
+            url = _search_hackernews(keyword)
+            if url:
+                return url
+        return _search_duckduckgo(source, keyword)
+
+
+def _collect_channel_material(source: str, url: str) -> dict | None:
+    try:
+        from .channels import collect_from_channel
+    except ImportError:
+        return None
+    try:
+        channel_content = collect_from_channel(source, url)
+    except Exception:
+        return None
+    if not channel_content or not channel_content.content_blocks:
+        return None
+    text = "\n\n".join(block.get("text", "") for block in channel_content.content_blocks if block.get("text")).strip()
+    if not text:
+        return None
+    return {
+        "title": channel_content.title,
+        "content": text,
+        "content_blocks": channel_content.content_blocks,
+        "extractor": f"channel:{source}",
+        "metadata": {
+            "platform": channel_content.source_platform,
+            "author": channel_content.author,
+            "published_at": channel_content.published_at,
+            "extraction_quality": channel_content.extraction_quality,
+        },
+    }
+
+
+def _search_hackernews(keyword: str) -> str | None:
+    try:
+        response = requests.get(
+            "https://hn.algolia.com/api/v1/search",
+            params={"query": keyword, "tags": "story", "hitsPerPage": 1},
+            timeout=15,
+            headers={"User-Agent": "KMM/0.2.0"},
+        )
+        response.raise_for_status()
+        data = response.json()
+    except Exception:
+        return None
+    hits = data.get("hits") or []
+    if not hits:
+        return None
+    hit = hits[0]
+    return hit.get("url") or f"https://news.ycombinator.com/item?id={hit.get('objectID', '')}"
+
+
+def _search_duckduckgo(source: str, keyword: str) -> str | None:
+    query = keyword
+    site_filter = SITE_FILTERS.get(source)
+    if site_filter:
+        query = f"{keyword} {site_filter}"
+    url = f"https://html.duckduckgo.com/html/?q={quote_plus(query)}"
+    try:
+        response = requests.get(url, timeout=20, headers={"User-Agent": "KMM/0.2.0", "Referer": "https://duckduckgo.com/"})
+        response.raise_for_status()
+    except Exception:
+        return None
+    soup = BeautifulSoup(response.text, "html.parser")
+    for anchor in soup.select("a.result__a, a[data-testid='result-title-a'], .result__body a"):
+        href = anchor.get("href", "").strip()
+        resolved = _normalize_search_href(href)
+        if resolved and resolved.startswith(("http://", "https://")):
+            return resolved
+    return None
+
+
+def _normalize_search_href(href: str) -> str:
+    if not href:
+        return ""
+    if href.startswith("//"):
+        return f"https:{href}"
+    if "duckduckgo.com/l/?" in href:
+        parsed = urlparse(href)
+        target = parse_qs(parsed.query).get("uddg", [""])[0]
+        return unquote(target)
+    return unescape(href)
 
 
 def collect_article(source: str, keyword: str) -> CollectionResult:

@@ -54,6 +54,19 @@ def vector_search(query: str, limit: int = 10, score_threshold: float = 0.5) -> 
     ]
 
 
+_EMBED_MODELS: dict[str, object] = {}
+
+
+def _get_sentence_transformer(model_name: str):
+    model = _EMBED_MODELS.get(model_name)
+    if model is None:
+        from sentence_transformers import SentenceTransformer
+
+        model = SentenceTransformer(model_name)
+        _EMBED_MODELS[model_name] = model
+    return model
+
+
 def _embed_query(query: str) -> list[float] | None:
     embed_fn = os.environ.get("KMM_EMBED_FN", "")
     if embed_fn == "openai":
@@ -62,9 +75,8 @@ def _embed_query(query: str) -> list[float] | None:
         resp = client.embeddings.create(input=[query], model="text-embedding-3-small")
         return resp.data[0].embedding
     elif embed_fn == "sentence_transformers":
-        from sentence_transformers import SentenceTransformer
-        model = SentenceTransformer(os.environ.get("KMM_EMBED_MODEL", "all-MiniLM-L6-v2"))
-        return model.encode([query]).tolist()[0]
+        model_name = os.environ.get("KMM_EMBED_MODEL", "all-MiniLM-L6-v2")
+        return _get_sentence_transformer(model_name).encode([query]).tolist()[0]
     return None
 
 

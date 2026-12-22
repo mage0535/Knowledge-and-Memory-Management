@@ -12,6 +12,7 @@ from typing import Any
 from runtime_support import CollectionResult
 
 from .note_generator import generate_note
+from .parse_router import parse_with_routing
 from .refinement import refine_pdf
 
 
@@ -179,11 +180,23 @@ class DocumentCollector:
         return sorted(discovered)
 
     def collect(self, path: str, output_dir: str | None = None) -> DocumentResult:
-        result = self.converter.convert(path)
+        source_path = os.path.abspath(os.path.expanduser(path))
+        if not os.path.isfile(source_path):
+            raise FileNotFoundError(source_path)
+        routed = parse_with_routing(source_path)
+        if routed.get("ok") and routed.get("text"):
+            result = DocumentResult(
+                text_content=routed["text"],
+                source_path=source_path,
+                source_format=DocumentConverter.get_format(source_path),
+                metadata={"engine": routed.get("engine", "parse_router"), "cache_hit": bool(routed.get("cache_hit"))},
+            )
+        else:
+            result = self.converter.convert(source_path)
         if output_dir:
             out_dir = Path(output_dir)
             out_dir.mkdir(parents=True, exist_ok=True)
-            out_path = out_dir / f"{Path(path).stem}.md"
+            out_path = out_dir / f"{Path(source_path).stem}.md"
             out_path.write_text(result.text_content, encoding="utf-8")
         return result
 

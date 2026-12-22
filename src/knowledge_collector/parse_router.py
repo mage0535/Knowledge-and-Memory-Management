@@ -1,24 +1,24 @@
-"""Multi-engine document parsing router with scoring and caching.
+"""Multi-engine document parsing router with scoring, OCR support, and safe caching.
 
 Engine registry pattern: each engine self-registers with capability descriptors.
-File-hash caching avoids redundant parsing across repeated collection runs.
+File-hash caching caches only successful parses so transient errors never poison future runs.
 """
 
 from __future__ import annotations
 
-from pathlib import Path
 import hashlib
 import json
 import os
+from pathlib import Path
 import subprocess
-import time
+from typing import Any
 
 
-ENGINE_REGISTRY: dict[str, dict] = {}
+ENGINE_REGISTRY: dict[str, dict[str, Any]] = {}
 CACHE_DIR = Path(os.environ.get("KMM_PARSE_CACHE_DIR", str(Path.home() / ".cache" / "kmm-parsers")))
 
 
-def register_engine(name: str, capabilities: dict, parser_fn) -> None:
+def register_engine(name: str, capabilities: dict[str, Any], parser_fn) -> None:
     ENGINE_REGISTRY[name] = {"capabilities": capabilities, "parser": parser_fn}
 
 
@@ -40,16 +40,20 @@ def _file_sha256(path: str) -> str:
     return h.hexdigest()
 
 
-def _cached_or_parse(source_path: str, engine: str, parser_fn) -> dict:
+def _cached_or_parse(source_path: str, engine: str, parser_fn) -> dict[str, Any]:
     cache_path = _cache_path(source_path, engine)
     if cache_path.exists():
         try:
-            return json.loads(cache_path.read_text(encoding="utf-8"))
+            cached = json.loads(cache_path.read_text(encoding="utf-8"))
+            if cached.get("ok"):
+                cached["cache_hit"] = True
+                return cached
         except (json.JSONDecodeError, OSError):
             pass
     result = parser_fn(source_path)
-    CACHE_DIR.mkdir(parents=True, exist_ok=True)
-    cache_path.write_text(json.dumps(result, ensure_ascii=False), encoding="utf-8")
+    if result.get("ok"):
+        CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        cache_path.write_text(json.dumps(result, ensure_ascii=False), encoding="utf-8")
     return result
 
 
@@ -61,7 +65,7 @@ def score_engine_for_file(file_path: str, engine_name: str) -> float:
         score += 0.3
     if caps.get("table_preservation") and ext in (".pdf", ".docx", ".xlsx"):
         score += 0.1
-    if caps.get("ocr_support") and ext in (".pdf", ".png", ".jpg", ".jpeg", ".tiff"):
+    if caps.get("ocr_support") and ext in (".pdf", ".png", ".jpg", ".jpeg", ".tiff", ".bmp", ".webp"):
         score += 0.1
     return min(score, 1.0)
 
@@ -70,22 +74,28 @@ def select_engines(file_path: str) -> list[str]:
     ext = Path(file_path).suffix.lower()
     text_formats = {".md", ".txt", ".markdown", ".json", ".csv", ".xml", ".html", ".htm", ".yaml", ".yml"}
     if ext in text_formats:
-        return ["markitdown", "plaintext"]
-    if ext == ".pdf":
-        return ["markitdown", "pdftotext", "plaintext"]
-    if ext in (".docx", ".doc", ".pptx", ".ppt", ".xlsx", ".xls"):
-        return ["markitdown", "plaintext"]
-    return ["markitdown", "plaintext"]
+        candidates = ["markitdown", "plaintext"]
+    elif ext in {".pdf", ".png", ".jpg", ".jpeg", ".tiff", ".bmp", ".webp"}:
+        candidates = ["docling", "markitdown", "pymupdf", "pdftotext", "plaintext"]
+    elif ext in {".docx", ".doc", ".pptx", ".ppt", ".xlsx", ".xls"}:
+        candidates = ["docling", "markitdown", "plaintext"]
+    else:
+        candidates = ["markitdown", "plaintext"]
+
+    available = [c for c in candidates if c in ENGINE_REGISTRY]
+    order_hint = {name: idx for idx, name in enumerate(candidates)}
+    available.sort(key=lambda name: (-score_engine_for_file(file_path, name), order_hint.get(name, 99)))
+    return available
 
 
-def parse_with_routing(file_path: str) -> dict:
+def parse_with_routing(file_path: str) -> dict[str, Any]:
     ext = Path(file_path).suffix.lower()
     source_path = os.path.abspath(os.path.expanduser(file_path))
     if not os.path.isfile(source_path):
         return {"ok": False, "engine": "none", "error": f"file not found: {file_path}"}
 
     engines = select_engines(file_path)
-    attempts = []
+    attempts: list[dict[str, Any]] = []
 
     for engine_name in engines:
         parser_fn = get_engine(engine_name)
@@ -94,8 +104,8 @@ def parse_with_routing(file_path: str) -> dict:
         try:
             result = _cached_or_parse(source_path, engine_name, parser_fn)
             result["engine"] = engine_name
-            result["cache_hit"] = result.get("cache_hit", False)
-            attempts.append(result)
+            result["cache_hit"] = bool(result.get("cache_hit", False))
+            attempts.append({k: v for k, v in result.items() if k != "text"})
             if result.get("ok"):
                 return result
         except Exception as exc:
@@ -110,30 +120,61 @@ def parse_with_routing(file_path: str) -> dict:
     }
 
 
-def batch_parse(paths: list[str], workers: int = 4) -> list[dict]:
+def batch_parse(paths: list[str], workers: int = 4) -> list[dict[str, Any]]:
     from concurrent.futures import ThreadPoolExecutor
-    results = []
+
     with ThreadPoolExecutor(max_workers=workers) as pool:
-        futures = {pool.submit(parse_with_routing, p): p for p in paths}
-        for future in futures:
-            results.append(future.result())
-    return results
+        futures = [pool.submit(parse_with_routing, p) for p in paths]
+        return [future.result() for future in futures]
 
 
-def _engine_markitdown(source_path: str) -> dict:
+def _engine_docling(source_path: str) -> dict[str, Any]:
+    try:
+        from docling.document_converter import DocumentConverter
+    except ImportError:
+        return {"ok": False, "error": "docling not installed"}
+
+    try:
+        converter = DocumentConverter()
+        converted = converter.convert(source_path)
+        text = converted.document.export_to_markdown() if hasattr(converted, "document") else str(converted)
+        return {"ok": bool(text and text.strip()), "text": (text or "").strip()}
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)}
+
+
+def _engine_markitdown(source_path: str) -> dict[str, Any]:
     try:
         from markitdown import MarkItDown
+
         md = MarkItDown()
         result = md.convert(source_path)
         text = result.text_content if hasattr(result, "text_content") else str(result)
-        return {"ok": bool(text.strip()), "text": text.strip()}
+        return {"ok": bool(text and text.strip()), "text": (text or "").strip()}
     except ImportError:
         return {"ok": False, "error": "markitdown not installed"}
     except Exception as exc:
         return {"ok": False, "error": str(exc)}
 
 
-def _engine_plaintext(source_path: str) -> dict:
+def _engine_pymupdf(source_path: str) -> dict[str, Any]:
+    if Path(source_path).suffix.lower() != ".pdf":
+        return {"ok": False, "error": "pymupdf supports .pdf only"}
+    try:
+        import fitz
+    except ImportError:
+        return {"ok": False, "error": "pymupdf not installed"}
+
+    try:
+        doc = fitz.open(source_path)
+        pages = [page.get_text("text").strip() for page in doc]
+        text = "\n\n".join(p for p in pages if p).strip()
+        return {"ok": bool(text), "text": text}
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)}
+
+
+def _engine_plaintext(source_path: str) -> dict[str, Any]:
     ext = Path(source_path).suffix.lower()
     text_formats = {".txt", ".md", ".markdown", ".json", ".csv", ".xml", ".html", ".htm", ".yaml", ".yml"}
     if ext not in text_formats:
@@ -142,21 +183,46 @@ def _engine_plaintext(source_path: str) -> dict:
     return {"ok": bool(text.strip()), "text": text.strip()}
 
 
-def _engine_pdftotext(source_path: str) -> dict:
+def _engine_pdftotext(source_path: str) -> dict[str, Any]:
     try:
         result = subprocess.run(
             ["pdftotext", "-layout", source_path, "-"],
-            capture_output=True, text=True, timeout=60,
+            capture_output=True,
+            text=True,
+            timeout=60,
         )
         if result.returncode != 0:
             return {"ok": False, "error": result.stderr.strip() or "pdftotext failed"}
-        return {"ok": True, "text": result.stdout.strip()}
+        text = result.stdout.strip()
+        return {"ok": bool(text), "text": text}
     except FileNotFoundError:
         return {"ok": False, "error": "pdftotext not installed"}
     except subprocess.TimeoutExpired:
         return {"ok": False, "error": "pdftotext timed out"}
 
 
-register_engine("markitdown", {"formats": [".pdf", ".docx", ".pptx", ".xlsx", ".html", ".csv", ".json", ".xml"], "table_preservation": True, "ocr_support": False}, _engine_markitdown)
-register_engine("pdftotext", {"formats": [".pdf"], "table_preservation": False, "ocr_support": False}, _engine_pdftotext)
-register_engine("plaintext", {"formats": [".txt", ".md", ".json", ".csv", ".xml", ".html", ".yaml", ".yml"], "table_preservation": False, "ocr_support": False}, _engine_plaintext)
+register_engine(
+    "docling",
+    {"formats": [".pdf", ".docx", ".pptx", ".xlsx", ".html", ".png", ".jpg", ".jpeg", ".tiff"], "table_preservation": True, "ocr_support": True},
+    _engine_docling,
+)
+register_engine(
+    "markitdown",
+    {"formats": [".pdf", ".docx", ".pptx", ".xlsx", ".html", ".csv", ".json", ".xml", ".md", ".txt"], "table_preservation": True, "ocr_support": False},
+    _engine_markitdown,
+)
+register_engine(
+    "pymupdf",
+    {"formats": [".pdf"], "table_preservation": False, "ocr_support": False},
+    _engine_pymupdf,
+)
+register_engine(
+    "pdftotext",
+    {"formats": [".pdf"], "table_preservation": False, "ocr_support": False},
+    _engine_pdftotext,
+)
+register_engine(
+    "plaintext",
+    {"formats": [".txt", ".md", ".markdown", ".json", ".csv", ".xml", ".html", ".htm", ".yaml", ".yml"], "table_preservation": False, "ocr_support": False},
+    _engine_plaintext,
+)

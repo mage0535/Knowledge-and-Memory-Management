@@ -1,15 +1,12 @@
-"""
-网页采集 — 全工具清单
-
-覆盖从轻量HTTP提取到反检测浏览器采集的全部场景。
-"""
+"""Web collection with real routing across channel adapters, Scrapling, Trafilatura, Readability, and BS4."""
 
 from __future__ import annotations
 
-from dataclasses import asdict
 from html import unescape
+import os
 import re
-from urllib.parse import urlparse
+from typing import Any
+from urllib.parse import urljoin, urlparse
 
 import requests
 from bs4 import BeautifulSoup
@@ -17,208 +14,407 @@ from bs4 import BeautifulSoup
 from runtime_support import CollectionResult
 from .note_generator import generate_note
 
-class WebCollector:
-    """网页知识采集 — 6 种采集引擎"""
 
-    # ============================================================
-    # 工具清单
-    # ============================================================
+DEFAULT_HEADERS = {
+    "User-Agent": "Mozilla/5.0 (X11; Linux x86_64; rv:134.0) Gecko/20100101 Firefox/134.0",
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+    "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
+}
+
+
+class WebCollector:
+    """Collect web content through a real fetch-and-extract routing chain."""
 
     ENGINES = {
-        # ─── MCP 工具（最高级，需 Hermes MCP 环境） ───
         "scrapling": {
-            "type": "mcp",
-            "level": "⭐⭐⭐⭐⭐",
-            "protocol": "MCP (Scrapling)",
-            "description": "反检测浏览器采集，内置Cloudflare Turnstile绕过、隐形浏览器指纹、WebGL保护",
-            "modes": {
-                "stealthy": "最高保护级别 - 反检测浏览器 + CF 验证码绕过",
-                "dynamic": "中保护级别 - Playwright 标准浏览器",
-                "http": "低保护级别 - 纯 HTTP 请求",
-            },
-            "features": [
-                "Cloudflare 验证码自动求解",
-                "WebGL/Canvas 指纹保护",
-                "WebRTC 泄露防护",
-                "浏览器会话复用（open_session/close_session）",
-                "批量 URL 并发采集（bulk_fetch）",
-                "Cookie 注入",
-                "多代理支持",
-                "截图能力（screenshot）",
-            ],
-            "script": "MCP: mcp_scrapling_*",
-            "status": "已部署 · 生产中",
+            "type": "python_or_mcp",
+            "level": "high",
+            "description": "Anti-bot HTTP/stealthy fetch engine via Scrapling when installed.",
         },
         "chrome_devtools": {
-            "type": "mcp",
-            "level": "⭐⭐⭐⭐⭐",
-            "protocol": "MCP (Chrome DevTools)",
-            "description": "完整 Chrome DevTools 协议控制，可操作页面、录制性能、网络请求分析",
-            "features": [
-                "完整浏览器自动化（导航/点击/填表/拖拽）",
-                "JavaScript 执行（evaluate_script）",
-                "网络请求拦截与分析",
-                "性能追踪（Lighthouse + Tracing）",
-                "内存堆快照",
-                "Console 日志捕获",
-                "截图 + 无障碍树快照",
-            ],
-            "script": "MCP: mcp_chrome_devtools_*",
-            "status": "已部署 · 生产中",
+            "type": "optional_mcp",
+            "level": "external",
+            "description": "Optional Chrome DevTools browser automation fetch path when available.",
         },
-        "gstack_browser": {
-            "type": "builtin",
-            "level": "⭐⭐⭐⭐⭐",
-            "description": "Hermes 内置浏览器工具，支持导航/点击/截图/Console/JavaScript执行",
-            "features": [
-                "URL 导航",
-                "页面截图 + 视觉分析（vision_analyze）",
-                "Console 日志读取",
-                "JavaScript 执行",
-                "AI 驱动交互（browser_click/type等）",
-            ],
-            "script": "browser_*",
-            "status": "已部署 · 生产中",
+        "channel_adapter": {
+            "type": "adapter",
+            "level": "high",
+            "description": "Use source-specific channel adapters when the URL matches a supported platform.",
         },
-
-        # ─── 专用采集脚本 ───
         "knowledge_fetch_router": {
             "type": "script",
-            "level": "⭐⭐⭐⭐",
-            "protocol": "Python",
-            "description": "智能 URL 路由采集器 — 自动选择最优采集策略",
-            "script": "scripts/knowledge_fetch_router.py",
-            "routing": [
-                "→ trafilatura（快速全文提取）",
-                "→ readability（内容可读性提取）",
-                "→ Crawl4AI（JS渲染+Markdown输出）",
-                "→ YouTube transcript（视频标题+字幕优先）",
-            ],
-            "status": "已部署 · 生产中",
-            "note": "首选的普通网页采集入口",
+            "level": "high",
+            "description": "CLI wrapper around the same in-process routing chain used by collect_web.",
         },
-        "knowledge_site_crawler": {
-            "type": "script",
-            "level": "⭐⭐⭐⭐",
-            "protocol": "Node.js (Crawlee)",
-            "description": "同域名网站批量爬虫 — 基于 Crawlee 的扩展采集",
-            "script": "scripts/knowledge_site_crawler.mjs",
-            "wrapper": "scripts/knowledge_site_crawler.sh",
-            "features": [
-                "同域名递归爬取",
-                "预览内容提取",
-                "爬取队列管理",
-            ],
-            "status": "已部署",
+        "trafilatura": {
+            "type": "python",
+            "level": "high",
+            "description": "Prefer trafilatura when installed for clean Markdown + link preservation.",
         },
-        "obscura_fetch_bridge": {
-            "type": "bridge",
-            "level": "⭐⭐⭐",
-            "protocol": "Python → Obscura",
-            "description": "动态网页 Markdown 提取桥接器 — 适合中等动态页面",
-            "script": "scripts/obscura_fetch_bridge.py",
-            "status": "已部署",
+        "readability": {
+            "type": "python",
+            "level": "medium",
+            "description": "Use readability-lxml when available for article body extraction.",
         },
-        "opensquilla_bridge": {
-            "type": "bridge",
-            "level": "⭐⭐⭐",
-            "protocol": "Python → OpenSquilla",
-            "description": "低 Token 侧车采集 — 适合简单页面的高效轻量方案",
-            "script": "scripts/opensquilla_bridge.py",
-            "status": "已部署",
+        "requests_http": {
+            "type": "http",
+            "level": "baseline",
+            "description": "Direct HTTP fetch used as the transport layer for extractor engines.",
         },
-
-        # ─── 内置工具（无额外依赖） ───
-        "web_extract": {
+        "html_metadata": {
+            "type": "parser",
+            "level": "baseline",
+            "description": "HTML title, image, and outbound link extraction before normalization.",
+        },
+        "bs4": {
             "type": "builtin",
-            "level": "⭐⭐",
-            "description": "Hermes 内置 HTTP 网页内容提取，Markdown 化输出",
-            "script": "web_extract (内置)",
-            "note": "最简单页面的首选，无JS渲染",
-            "status": "已部署 · 生产中",
+            "level": "baseline",
+            "description": "Fallback HTML text extraction with BeautifulSoup.",
         },
-        "ripgrep_kb_scan": {
-            "type": "script",
-            "level": "⭐⭐",
-            "protocol": "Python + ripgrep",
-            "description": "知识库快速预筛 — 通过 ripgrep 快速扫描已索引内容",
-            "script": "scripts/ripgrep_kb_scan.py",
-            "status": "已部署",
-            "note": "适合采集前先去重判断",
+        "plain_text_fallback": {
+            "type": "fallback",
+            "level": "baseline",
+            "description": "Last-resort plain text preservation when richer extraction is unavailable.",
+        },
+        "routing_trace": {
+            "type": "metadata",
+            "level": "baseline",
+            "description": "Persist engine-attempt trace in note metadata for observability.",
         },
     }
-
-    # ============================================================
-    # 采集策略
-    # ============================================================
 
     STRATEGY = {
-        "simple_page": {
-            "description": "简单静态页面",
-            "chain": ["web_extract", "knowledge_fetch_router", "scrapling_http"],
-        },
-        "dynamic_page": {
-            "description": "动态渲染页面 (JS/SPA)",
-            "chain": ["scrapling_dynamic", "chrome_devtools", "gstack_browser"],
-        },
-        "anti_bot_page": {
-            "description": "反爬/Cloudflare 保护页面",
-            "chain": ["scrapling_stealthy", "chrome_devtools"],
-        },
-        "batch_site": {
-            "description": "整站批量采集",
-            "chain": ["knowledge_site_crawler", "scrapling_bulk"],
-        },
+        "auto": ["channel_adapter", "trafilatura", "readability", "scrapling", "bs4"],
+        "simple_page": ["trafilatura", "readability", "bs4"],
+        "dynamic_page": ["channel_adapter", "scrapling", "trafilatura", "readability", "bs4"],
+        "anti_bot_page": ["scrapling", "channel_adapter", "trafilatura", "bs4"],
+        "batch_site": ["trafilatura", "bs4"],
     }
 
-    def collect(self, url, strategy="auto"):
-        """采集网页内容，自动按策略链降级
-
-        Args:
-            url: 目标 URL
-            strategy: auto / simple_page / dynamic_page / anti_bot_page / batch_site
-        """
-        response = requests.get(url, timeout=20, headers={"User-Agent": "KMM/0.1.0"})
-        response.raise_for_status()
-        html = response.text
-        soup = BeautifulSoup(html, "html.parser")
-        title = ""
-        if soup.title and soup.title.string:
-            title = soup.title.string.strip()
-        text = self._extract_text(soup)
-        if not title:
-            title = urlparse(url).netloc or "web-note"
-        preview = text[:1000]
+    def collect(self, url: str, strategy: str = "auto") -> CollectionResult:
+        extracted = fetch_url_material(url, strategy=strategy)
         note = generate_note(
             {
-                "title": title,
-                "content": text or preview or url,
+                "title": extracted["title"],
+                "content": extracted["content"],
+                "content_blocks": extracted.get("content_blocks", []),
                 "source_type": "web",
                 "source_ref": url,
-                "metadata": {"strategy": strategy, "extractor": "requests+bs4"},
+                "metadata": extracted["metadata"],
             },
             template="web",
         )
         return CollectionResult(
             source_type="web",
-            title=title,
-            content_preview=preview,
+            title=extracted["title"],
+            content_preview=extracted["content"][:1000],
             url=url,
             note_path=note["note_path"],
             gbrain_slug=note["note_id"],
-            extractor="requests+bs4",
-            metadata={"strategy": strategy},
+            extractor=extracted["extractor"],
+            metadata=extracted["metadata"],
         )
 
-    @staticmethod
-    def _extract_text(soup: BeautifulSoup) -> str:
-        for tag in soup(["script", "style", "noscript"]):
-            tag.decompose()
-        text = soup.get_text("\n")
-        text = unescape(text)
-        lines = [line.strip() for line in text.splitlines()]
-        cleaned = "\n".join(line for line in lines if line)
-        return re.sub(r"\n{3,}", "\n\n", cleaned).strip()
+
+def fetch_url_material(url: str, strategy: str = "auto") -> dict[str, Any]:
+    attempts: list[dict[str, Any]] = []
+    sequence = WebCollector.STRATEGY.get(strategy, WebCollector.STRATEGY["auto"])
+
+    if "channel_adapter" in sequence:
+        extracted = _extract_via_channel_adapter(url)
+        attempts.append(_attempt_payload("channel_adapter", extracted))
+        if extracted.get("ok"):
+            return _finalize_extraction(url, strategy, extracted, attempts)
+
+    html = ""
+    http_error = ""
+    if strategy == "anti_bot_page" and "scrapling" in sequence:
+        scrap_res = _extract_via_scrapling(url, html="")
+        attempts.append(_attempt_payload("scrapling", scrap_res))
+        if scrap_res.get("ok"):
+            return _finalize_extraction(url, strategy, scrap_res, attempts)
+
+    try:
+        response = _http_get(url)
+        html = _response_html(response)
+    except Exception as exc:
+        http_error = str(exc)
+
+    if not html and "scrapling" in sequence:
+        scrap_res = _extract_via_scrapling(url, html="")
+        if not scrap_res.get("ok") and http_error and not scrap_res.get("error"):
+            scrap_res["error"] = http_error
+        attempts.append(_attempt_payload("scrapling", scrap_res))
+        if scrap_res.get("ok"):
+            return _finalize_extraction(url, strategy, scrap_res, attempts)
+        if not html:
+            raise RuntimeError(http_error or scrap_res.get("error") or f"failed to fetch {url}")
+
+    outbound_links = _extract_outbound_links(html, url)
+
+    if "trafilatura" in sequence:
+        extracted = _extract_via_trafilatura(url, html)
+        attempts.append(_attempt_payload("trafilatura", extracted))
+        if extracted.get("ok") and len(extracted.get("content", "")) >= 120:
+            extracted.setdefault("metadata", {})["outbound_links"] = outbound_links
+            return _finalize_extraction(url, strategy, extracted, attempts)
+
+    if "readability" in sequence:
+        extracted = _extract_via_readability(url, html)
+        attempts.append(_attempt_payload("readability", extracted))
+        if extracted.get("ok") and len(extracted.get("content", "")) >= 120:
+            extracted.setdefault("metadata", {})["outbound_links"] = outbound_links
+            return _finalize_extraction(url, strategy, extracted, attempts)
+
+    if "scrapling" in sequence and strategy != "anti_bot_page":
+        scrap_res = _extract_via_scrapling(url, html="")
+        attempts.append(_attempt_payload("scrapling", scrap_res))
+        if scrap_res.get("ok"):
+            return _finalize_extraction(url, strategy, scrap_res, attempts)
+
+    extracted = _extract_via_bs4(url, html)
+    extracted.setdefault("metadata", {})["outbound_links"] = outbound_links
+    attempts.append(_attempt_payload("bs4", extracted))
+    return _finalize_extraction(url, strategy, extracted, attempts)
+
+
+def _response_html(response: Any) -> str:
+    enc = getattr(response, "encoding", None)
+    raw = getattr(response, "content", None)
+    if isinstance(raw, (bytes, bytearray)) and (not enc or str(enc).lower() == "iso-8859-1"):
+        apparent = getattr(response, "apparent_encoding", None) or "utf-8"
+        return bytes(raw).decode(apparent, errors="replace")
+    return response.text
+
+
+def _http_get(url: str) -> requests.Response:
+    proxy = (os.environ.get("KMM_PROXY") or "").strip()
+    if proxy:
+        response = requests.get(
+            url,
+            timeout=20,
+            headers=DEFAULT_HEADERS,
+            proxies={"http": proxy, "https": proxy},
+        )
+    else:
+        response = requests.get(url, timeout=20, headers=DEFAULT_HEADERS)
+    response.raise_for_status()
+    return response
+
+
+def _attempt_payload(engine: str, extracted: dict[str, Any]) -> dict[str, Any]:
+    payload = {"engine": engine, "ok": bool(extracted.get("ok"))}
+    if extracted.get("error"):
+        payload["error"] = extracted["error"]
+    if extracted.get("title"):
+        payload["title"] = extracted["title"]
+    return payload
+
+
+def _finalize_extraction(url: str, strategy: str, extracted: dict[str, Any], attempts: list[dict[str, Any]]) -> dict[str, Any]:
+    title = (extracted.get("title") or urlparse(url).netloc or "web-note").strip()
+    content = (extracted.get("content") or url).strip()
+    metadata = dict(extracted.get("metadata") or {})
+    metadata.update(
+        {
+            "strategy": strategy,
+            "extractor": extracted.get("extractor", "unknown"),
+            "routing_attempts": attempts,
+        }
+    )
+    return {
+        "title": title,
+        "content": content,
+        "content_blocks": extracted.get("content_blocks") or [{"type": "text", "text": content, "order": 0, "source_ref": url}],
+        "extractor": extracted.get("extractor", "unknown"),
+        "metadata": metadata,
+    }
+
+
+def _extract_outbound_links(html: str, base_url: str, limit: int = 30) -> list[dict[str, str]]:
+    if not html:
+        return []
+    soup = BeautifulSoup(html, "html.parser")
+    root = soup.find("article") or soup.find("main") or soup.body or soup
+    seen: set[str] = set()
+    links: list[dict[str, str]] = []
+    for anchor in root.find_all("a", href=True):
+        href = str(anchor.get("href") or "").strip()
+        if not href or href.startswith(("#", "javascript:", "mailto:", "data:")):
+            continue
+        abs_url = urljoin(base_url, href)
+        parsed = urlparse(abs_url)
+        if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+            continue
+        if abs_url in seen:
+            continue
+        seen.add(abs_url)
+        links.append({"url": abs_url, "text": anchor.get_text(" ", strip=True)[:120]})
+        if len(links) >= limit:
+            break
+    return links
+
+
+def _extract_via_channel_adapter(url: str) -> dict[str, Any]:
+    try:
+        from .channels import CHANNEL_REGISTRY
+    except ImportError as exc:
+        return {"ok": False, "error": str(exc)}
+
+    for platform, adapter in CHANNEL_REGISTRY.items():
+        try:
+            if not adapter.can_handle(url):
+                continue
+            content = adapter.fetch(url)
+        except Exception as exc:
+            return {"ok": False, "error": f"{platform}: {exc}"}
+        if not content or not content.content_blocks:
+            continue
+        text = "\n\n".join(block.get("text", "") for block in content.content_blocks if block.get("text")).strip()
+        if not text:
+            continue
+        meta = dict(getattr(content, "metadata", None) or {})
+        meta.update(
+            {
+                "platform": getattr(content, "source_platform", platform),
+                "author": getattr(content, "author", ""),
+                "published_at": getattr(content, "published_at", ""),
+                "extraction_quality": getattr(content, "extraction_quality", ""),
+            }
+        )
+        return {
+            "ok": True,
+            "title": getattr(content, "title", "") or urlparse(url).netloc,
+            "content": text,
+            "content_blocks": content.content_blocks,
+            "extractor": f"channel:{platform}",
+            "metadata": meta,
+        }
+    return {"ok": False, "error": "no matching channel adapter"}
+
+
+def _extract_via_scrapling(url: str, html: str = "") -> dict[str, Any]:
+    try:
+        from scrapling.fetchers import Fetcher, StealthyFetcher
+    except ImportError:
+        return {"ok": False, "error": "scrapling not installed"}
+
+    proxy = (os.environ.get("KMM_PROXY") or "").strip() or None
+    page = None
+    last_err = "scrapling returned empty page"
+    for cls in (Fetcher, StealthyFetcher):
+        try:
+            kwargs: dict[str, Any] = {"timeout": 25}
+            if proxy:
+                kwargs["proxy"] = proxy
+            page = cls.get(url, **kwargs) if hasattr(cls, "get") else cls.fetch(url, **kwargs)
+            raw_html = getattr(page, "html_content", None) or getattr(page, "body", "") or ""
+            if isinstance(raw_html, bytes):
+                raw_html = raw_html.decode("utf-8", errors="replace")
+            if raw_html and len(raw_html) > 200:
+                links = _extract_outbound_links(raw_html, url)
+                trafi = _extract_via_trafilatura(url, raw_html)
+                if trafi.get("ok"):
+                    trafi["extractor"] = f"scrapling+{cls.__name__}+trafilatura"
+                    trafi.setdefault("metadata", {})["outbound_links"] = links
+                    return trafi
+                bs = _extract_via_bs4(url, raw_html)
+                bs["extractor"] = f"scrapling+{cls.__name__}+bs4"
+                bs.setdefault("metadata", {})["outbound_links"] = links
+                return bs
+        except Exception as exc:
+            last_err = str(exc)
+            continue
+    return {"ok": False, "error": last_err}
+
+
+def _extract_via_trafilatura(url: str, html: str) -> dict[str, Any]:
+    try:
+        import trafilatura
+    except ImportError:
+        return {"ok": False, "error": "trafilatura not installed"}
+
+    try:
+        text = trafilatura.extract(
+            html,
+            url=url,
+            include_comments=False,
+            include_links=True,
+            include_images=True,
+            include_tables=True,
+            output_format="markdown",
+        )
+    except TypeError:
+        text = trafilatura.extract(html, include_comments=False, include_links=True, output_format="txt")
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)}
+    if not text or not text.strip():
+        return {"ok": False, "error": "no text extracted"}
+    title = _html_title(html, url)
+    return {
+        "ok": True,
+        "title": title,
+        "content": text.strip(),
+        "extractor": "trafilatura",
+        "metadata": {"engine": "trafilatura"},
+    }
+
+
+def _extract_via_readability(url: str, html: str) -> dict[str, Any]:
+    try:
+        from readability import Document
+    except ImportError:
+        return {"ok": False, "error": "readability not installed"}
+
+    try:
+        document = Document(html)
+        title = document.short_title() or _html_title(html, url)
+        summary_html = document.summary()
+        soup = BeautifulSoup(summary_html, "html.parser")
+        text = _extract_text(soup)
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)}
+    if not text:
+        return {"ok": False, "error": "no text extracted"}
+    return {
+        "ok": True,
+        "title": title,
+        "content": text,
+        "extractor": "readability",
+        "metadata": {"engine": "readability"},
+    }
+
+
+def _extract_via_bs4(url: str, html: str) -> dict[str, Any]:
+    soup = BeautifulSoup(html, "html.parser")
+    title = _html_title(html, url)
+    text = _extract_text(soup)
+    return {
+        "ok": True,
+        "title": title,
+        "content": text or url,
+        "extractor": "requests+bs4",
+        "metadata": {"engine": "bs4"},
+    }
+
+
+def _html_title(html: str, url: str) -> str:
+    soup = BeautifulSoup(html, "html.parser")
+    if soup.title and soup.title.string:
+        title = soup.title.string.strip()
+        if title:
+            return title
+    return urlparse(url).netloc or "web-note"
+
+
+def _extract_text(soup: BeautifulSoup) -> str:
+    for tag in soup(["script", "style", "noscript"]):
+        tag.decompose()
+    text = soup.get_text("\n")
+    text = unescape(text)
+    lines = [line.strip() for line in text.splitlines()]
+    cleaned = "\n".join(line for line in lines if line)
+    return re.sub(r"\n{3,}", "\n\n", cleaned).strip()
 
 
 def collect_web(url: str, strategy: str = "auto") -> CollectionResult:

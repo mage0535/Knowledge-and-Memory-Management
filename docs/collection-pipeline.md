@@ -1,14 +1,15 @@
-# 知识采集管线 — 全工具清单
+# 知识采集管线 — 全工具清单 (v0.3.0)
 
 ## 总览
 
-本插件集成了 KMM 公开运行时中的 **40+ 采集和分析工具**，按源类型分为 9 大模块。
+本插件集成了 KMM 公开运行时中的 **50+ 采集、引用展开、精炼和分析工具**。
 
-**最新更新 (2026-06-16)：**
-- 新增 MarkItDown 统一文档采集能力
-- 新增批量视频转录（douyin_batch_transcriber + media_transcriber_wrapper）
-- 新增知识管理工具（自动发现 + 三层召回 + 双向云同步）
-- book_to_skill 自动触发管线集成
+**最新更新 (2026-12-22, v0.3.0)：**
+- 新增 `pipeline.ingest_link` 一键全模态采集 → depth-1 引用链展开 → 本地/联网知识延伸 → 封闭式分类归档流水线
+- 新增 `taxonomy.py` + `configs/taxonomy.example.yaml` 路径与分类白名单护栏
+- 视频模块移除 4000 字符截断与死代码，新增 `youtube-transcript-api` + `faster-whisper` ASR 与代理支持，修复 `scene_detector` 临时目录生命周期并优先集成 RapidOCR
+- 网页采集开启 `trafilatura` `include_links=True` Markdown 保留外链并接通 Scrapling；文档路由优先 `docling`
+- 新增 `http_service.py`（Bearer 鉴权）+ `kmm_mcp_proxy.py` + 13 个 MCP 工具（完整握手）
 
 ## 1. 网页采集（9 种引擎）
 
@@ -116,10 +117,10 @@ python3 $AGENT_HOME/scripts/sensenova_dispatcher.py word <file.docx>
 
 | 步骤 | 工具 | 说明 |
 |------|------|------|
-| 结构化提炼 | LLM (DeepSeek/OpenAI) | 原始材料→结构化要点 |
-| 本地写入 | 文件系统 | `其他笔记/[笔记名]/[笔记名].md` |
-| 知识图谱 | gbrain MCP | `gbrain_put_page` + `add_link` + `add_tag` |
-| 云盘同步 | rclone | OneDrive/Google Drive等12+云盘（双向） |
+| 结构化提炼 | LlmKnowledgeAnalyzer / deterministic | 长文 Map-Reduce 分块提炼，无可用密钥时自动回落规则分析 |
+| 分类与本地写入 | `taxonomy` + `NoteGenerator` | 封闭式白名单 `<Category>/<Topic>/<Topic>.md` |
+| 知识图谱 | gbrain MCP / CLI | `gbrain_put_page` + `add_link` + `add_tag` |
+| 云盘同步 | `rclone` + 白名单守卫 | `KMM_ALLOWED_REMOTE_PREFIXES` 校验 + `--update` 增量同步 |
 
 ## 7. 知识精炼（book→skill）
 

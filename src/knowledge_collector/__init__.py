@@ -5,10 +5,11 @@
 按采集源类型分模块组织。
 """
 
-__version__ = "1.1.0"
+__version__ = "0.3.0"
 
 from .article import collect_article
 from .analysis import KnowledgeAnalyzer, analyze_material, render_knowledge_note
+from .citation_expander import expand_citations, extract_candidate_citations
 from .document import (
     DocumentCollector,
     DocumentConversionError,
@@ -19,9 +20,12 @@ from .document import (
     collect_book,
     collect_document,
 )
-from .note_generator import generate_note
-from .video import collect_video
-from .web import collect_web
+from .knowledge_enricher import enrich_knowledge
+from .note_generator import generate_note, render_obsidian_note
+from .pipeline import detect_source_kind, ingest_link
+from .taxonomy import classify_category, load_taxonomy, resolve_obsidian_note_path, sanitize_topic_name, validate_remote_target
+from .video import collect_video, fetch_video_material, transcribe_video_asr
+from .web import collect_web, fetch_url_material
 from .query_rewrite import preprocess_query, expand_query, detect_language, extract_entities
 from .channels import (
     ChannelAdapter,
@@ -130,4 +134,18 @@ __all__ = [
     "vector_search",
     "rrf_fusion",
     "rerank_results",
+    "ingest_link",
+    "detect_source_kind",
+    "extract_candidate_citations",
+    "expand_citations",
+    "enrich_knowledge",
+    "classify_category",
+    "load_taxonomy",
+    "sanitize_topic_name",
+    "resolve_obsidian_note_path",
+    "validate_remote_target",
+    "render_obsidian_note",
+    "fetch_url_material",
+    "fetch_video_material",
+    "transcribe_video_asr",
 ]

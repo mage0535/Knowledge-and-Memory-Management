@@ -279,9 +279,10 @@ def test_devops_kmm_health():
 
 def test_devops_mcp_server():
     from mcp_server import TOOLS as MCP_TOOLS
-    assert len(MCP_TOOLS) >= 5
+    assert len(MCP_TOOLS) >= 7
     assert "kmm_collect_web" in MCP_TOOLS
     assert "kmm_search" in MCP_TOOLS
+    assert "kmm_collect_article" in MCP_TOOLS
 
 
 # ── Performance benchmarks exist ──

@@ -9,10 +9,20 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-blue)](https://www.python.org/)
-[![yt-dlp 2026.3](https://img.shields.io/badge/yt--dlp-2026.3-green)](https://github.com/yt-dlp/yt-dlp)
+[![Version 0.3.0](https://img.shields.io/badge/Version-0.3.0-blue)](plugin.yaml)
+[![yt-dlp 2026.12](https://img.shields.io/badge/yt--dlp-2026.12-green)](https://github.com/yt-dlp/yt-dlp)
 [![PRs Welcome](https://img.shields.io/badge/PRs-welcome-brightgreen)](https://github.com/mage0535/Knowledge-and-Memory-Management/pulls)
 
-[**中文文档**](README.md) | [**Collection Pipeline**](docs/collection-pipeline.md)
+[**中文文档**](README.md) | [**Collection Pipeline**](docs/collection-pipeline.md) | [**API Reference**](docs/api-reference.md)
+
+---
+
+## What's New in v0.3.0
+
+- **Unified Ingestion Pipeline (`ingest_link`)**: Single entry point for web, video, article, and document inputs — full extraction -> depth-1 outbound citation expansion -> local KB wikilink & web enrichment -> closed-set taxonomy classification -> structured Obsidian Markdown output (`<Category>/<Topic>/<Topic>.md`).
+- **Closed-Set Taxonomy & Remote Path Guardrails**: Configured via `KMM_TAXONOMY_FILE` (template in `configs/taxonomy.example.yaml`) and `KMM_ALLOWED_REMOTE_PREFIXES` to prevent directory proliferation or unauthorized cloud writes.
+- **Upgraded Extraction Stack**: `trafilatura` Markdown mode with `include_links=True`, Scrapling anti-bot fallback, full `yt-dlp` VTT timestamps + `youtube-transcript-api` + `faster-whisper` ASR fallback, `RapidOCR` + timestamp-aligned scene keyframes, and `Docling` OCR PDF routing.
+- **Shared Loopback Service & MCP v2**: `src/http_service.py` + `scripts/kmm_mcp_proxy.py` + 13 MCP tools in `src/mcp_server.py` with standard `initialize` handshake and Bearer auth.
 
 </div>
 

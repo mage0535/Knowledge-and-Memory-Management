@@ -7,10 +7,20 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-blue)](https://www.python.org/)
-[![yt-dlp 2026.3](https://img.shields.io/badge/yt--dlp-2026.3-green)](https://github.com/yt-dlp/yt-dlp)
+[![Version 0.3.0](https://img.shields.io/badge/Version-0.3.0-blue)](plugin.yaml)
+[![yt-dlp 2026.12](https://img.shields.io/badge/yt--dlp-2026.12-green)](https://github.com/yt-dlp/yt-dlp)
 [![PRs Welcome](https://img.shields.io/badge/PRs-welcome-brightgreen)](https://github.com/mage0535/Knowledge-and-Memory-Management/pulls)
 
-[**English**](README_EN.md) | [**采集管线**](docs/collection-pipeline.md)
+[**English**](README_EN.md) | [**采集管线**](docs/collection-pipeline.md) | [**API 文档**](docs/api-reference.md)
+
+---
+
+## v0.3.0 核心升级亮点
+
+- **统一全模态流水线 (`ingest_link`)**：输入任意网页/视频/文档链接 → 自动提取正文与字幕（无字幕时自动 `faster-whisper` ASR 降级，含关键帧 RapidOCR）→ 引用/参考链 depth-1 展开 → 本地笔记/gbrain `[[双向链接]]` 与联网知识延伸 → Map-Reduce 长文精炼。
+- **封闭式分类与路径安全 (`taxonomy.py`)**：支持通过 `KMM_TAXONOMY_FILE`（模板见 `configs/taxonomy.example.yaml`）配置固定一级分类白名单，规范化输出 `<notes_root>/<Category>/<Topic>/<Topic>.md`，并通过 `KMM_ALLOWED_REMOTE_PREFIXES` 严格拦截未授权云盘路径。
+- **Docling + RapidOCR + Trafilatura + Scrapling 集成**：网页默认 `output_format="markdown", include_links=True` 保留原始引用；文档路由优先 `docling` 处理复杂与扫描 PDF（仅缓存成功解析结果）。
+- **完整 MCP v2 & 本地 HTTP 服务 (`src/http_service.py` + `scripts/kmm_mcp_proxy.py`)**：支持完整 MCP `initialize` / `tools/list` / `tools/call`（13 个工具），并提供带 Bearer Token 鉴权的 loopback HTTP 服务供多智能体与沙箱工作台共享调用。
 
 ---
 
@@ -347,9 +357,30 @@ knowledge-discovery（自动化）
 | `augmented_search(query, domain)` | 本地优先 + AnySearch 回落 |
 | `augmented_search.list_domains()` | 查询 AnySearch 全部垂直领域 |
 
+### 7. HTTP + MCP 多端共享服务 (v0.3.0)
+
+```bash
+# 启动带 Bearer Token 鉴权的统一后端服务
+export KMM_TAXONOMY_FILE=/path/to/taxonomy.yaml
+export KMM_ALLOWED_REMOTE_PREFIXES="onedrive:MyVault/Notes"
+export KMM_SERVICE_TOKEN_FILE=/path/to/bearer.key
+python3 src/http_service.py
+
+# 沙箱 Agent 侧通过零依赖 MCP stdio 代理接入
+KMM_SERVICE_URL=http://127.0.0.1:18860 KMM_SERVICE_TOKEN_FILE=/path/to/bearer.key \
+  python3 scripts/kmm_mcp_proxy.py
+```
+
 ---
 
 ## 更新日志
+
+### 2026-12-22 (v0.3.0)
+
+- **全模态采集修复与升级**：清理 `video.py` 死代码与 4000 字符截断，新增 `youtube-transcript-api` + `faster-whisper` ASR 降级和代理支持；修复 `scene_detector.py` 临时目录过早清理 Bug 与时间戳对齐，优先使用 RapidOCR。
+- **引用链展开与知识延伸**：新增 `citation_expander.py`（提取高价值外链并并行 depth-1 展开）、`knowledge_enricher.py`（本地 `[[wikilinks]]` + Tavily/AnySearch 延伸），`web.py` 改为 `include_links=True` Markdown 输出并接通 Scrapling。
+- **封闭式分类与云同步防护**：新增 `taxonomy.py` 与 `configs/taxonomy.example.yaml` 强制规范 `<Category>/<Topic>/<Topic>.md` 输出与 `KMM_ALLOWED_REMOTE_PREFIXES` 远端白名单；修复 `parse_router.py` 集成 Docling 且不缓存失败结果。
+- **统一流水线与多端服务**：新增 `pipeline.ingest_link`、`src/http_service.py`、`scripts/kmm_mcp_proxy.py`，将 `mcp_server.py` 扩展至 13 个工具并补齐标准 MCP `initialize` 握手。
 
 ### 2026-06-16
 

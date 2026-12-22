@@ -18,3 +18,4 @@ sensenova_dispatcher.py
 verify_plugin.sh
 sensitive_scan.py
 kmm_health_check.py
+kmm_mcp_proxy.py

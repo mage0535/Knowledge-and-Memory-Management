@@ -29,8 +29,8 @@ class XiaohongshuAdapter(ChannelAdapter):
 
         try:
             resp = requests.get(url_or_id, timeout=20, headers={
-                "User-Agent": "KMM/0.1.0",
-                "Accept": "text/html",
+                "User-Agent": "Mozilla/5.0 (X11; Linux x86_64; rv:134.0) Gecko/20100101 Firefox/134.0",
+                "Accept": "text/html,application/xhtml+xml",
                 "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
             })
             resp.raise_for_status()
@@ -94,7 +94,13 @@ def _ocr_image_url(url: str) -> str:
         import requests
         with TemporaryDirectory() as tmpdir:
             img_path = Path(tmpdir) / "frame.png"
-            resp = requests.get(url, timeout=10, headers={"User-Agent": "KMM/0.1.0"})
+            resp = requests.get(
+                url,
+                timeout=10,
+                headers={
+                    "User-Agent": "Mozilla/5.0 (X11; Linux x86_64; rv:134.0) Gecko/20100101 Firefox/134.0"
+                },
+            )
             resp.raise_for_status()
             img_path.write_bytes(resp.content)
             return _ocr_image_file(str(img_path))
@@ -103,25 +109,8 @@ def _ocr_image_url(url: str) -> str:
 
 
 def _ocr_image_file(path: str) -> str:
-    try:
-        from paddleocr import PaddleOCR
-        ocr = PaddleOCR(lang="ch", use_angle_cls=True, show_log=False)
-        result = ocr.ocr(path)
-        if result and result[0]:
-            return " ".join(line[1][0] for line in result[0] if len(line) > 1)
-    except ImportError:
-        pass
-    try:
-        import subprocess
-        result = subprocess.run(
-            ["tesseract", path, "stdout", "-l", "chi_sim+eng"],
-            capture_output=True, text=True, timeout=30,
-        )
-        if result.returncode == 0:
-            return result.stdout.strip()
-    except (FileNotFoundError, subprocess.TimeoutExpired):
-        pass
-    return ""
+    from ..scene_detector import ocr_frame
+    return ocr_frame(path)
 
 
 register_adapter(XiaohongshuAdapter())

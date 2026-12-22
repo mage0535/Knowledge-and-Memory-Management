@@ -5,6 +5,9 @@ import os
 import subprocess
 import sys
 import sqlite3
+import threading
+from urllib.request import Request, urlopen
+import json
 
 
 REPO = Path(__file__).resolve().parent.parent
@@ -162,6 +165,26 @@ def test_collect_web_uses_structured_note_pipeline(monkeypatch, tmp_path: Path):
     assert knowledge_path.exists()
 
 
+def test_collect_web_routes_via_channel_adapter(monkeypatch, tmp_path: Path):
+    monkeypatch.setenv("KMM_NOTES_DIR", str(tmp_path / "notes"))
+
+    class DummyChannelContent:
+        title = "HN Story"
+        source_platform = "hackernews"
+        author = "pg"
+        published_at = "2026-01-01T00:00:00Z"
+        extraction_quality = "high"
+        content_blocks = [{"type": "text", "text": "# HN Story\n\nUseful extracted story.", "order": 0, "source_ref": "u"}]
+
+    monkeypatch.setattr("knowledge_collector.channels.CHANNEL_REGISTRY", {"hackernews": type("A", (), {"can_handle": staticmethod(lambda url: True), "fetch": staticmethod(lambda url: DummyChannelContent())})()})
+
+    result = web_module.collect_web("https://news.ycombinator.com/item?id=1")
+
+    assert result.extractor == "channel:hackernews"
+    assert result.title == "HN Story"
+    assert Path(result.note_path).exists()
+
+
 def test_collect_article_supports_url_and_keyword_modes(monkeypatch, tmp_path: Path):
     monkeypatch.setenv("KMM_NOTES_DIR", str(tmp_path / "notes"))
     monkeypatch.setattr(
@@ -179,6 +202,24 @@ def test_collect_article_supports_url_and_keyword_modes(monkeypatch, tmp_path: P
     assert Path(from_url.note_path).exists()
     assert from_keyword.source_type == "article"
     assert "weekly digest" in Path(from_keyword.note_path).read_text(encoding="utf-8")
+
+
+def test_collect_article_keyword_mode_discovers_real_url(monkeypatch, tmp_path: Path):
+    monkeypatch.setenv("KMM_NOTES_DIR", str(tmp_path / "notes"))
+    monkeypatch.setattr("knowledge_collector.article._search_duckduckgo", lambda source, keyword: "https://example.com/discovered")
+    monkeypatch.setattr(
+        web_module.requests,
+        "get",
+        lambda url, timeout=20, headers=None: DummyResponse(
+            "<html><head><title>Discovered</title></head><body><article>Discovered article body.</article></body></html>"
+        ),
+    )
+
+    result = collect_article("wechat", "weekly digest")
+
+    assert result.metadata["discovered_url"] == "https://example.com/discovered"
+    assert Path(result.note_path).exists()
+    assert "Discovered article body" in Path(result.note_path).read_text(encoding="utf-8")
 
 
 def test_collect_video_creates_structured_capture_note(monkeypatch, tmp_path: Path):
@@ -242,6 +283,30 @@ def test_generate_note_writes_knowledge_sidecar(monkeypatch, tmp_path: Path):
     text = note_path.read_text(encoding="utf-8")
     assert "## Claims And Evidence" in text
     assert "knowledge_object" in text
+
+
+def test_mcp_http_transport_handles_jsonrpc(monkeypatch):
+    sys.path.insert(0, str(REPO / "src"))
+    import mcp_server
+
+    server = mcp_server.create_http_server(host="127.0.0.1", port=0)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        port = server.server_address[1]
+        health = json.loads(urlopen(f"http://127.0.0.1:{port}/health", timeout=5).read().decode("utf-8"))
+        assert health["ok"] is True
+
+        payload = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}).encode("utf-8")
+        req = Request(f"http://127.0.0.1:{port}/mcp", data=payload, headers={"Content-Type": "application/json"})
+        response = json.loads(urlopen(req, timeout=5).read().decode("utf-8"))
+        tool_names = [item["name"] for item in response["result"]["tools"]]
+        assert "kmm_collect_web" in tool_names
+        assert "kmm_collect_article" in tool_names
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
 
 
 def test_uninstall_preserves_knowledge_data():

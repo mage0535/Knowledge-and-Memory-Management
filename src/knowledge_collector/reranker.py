@@ -55,10 +55,15 @@ def rerank(query: str, documents: list[dict], top_n: int | None = None) -> list[
 
 def _localfallback_rerank(query: str, documents: list[dict]) -> list[dict]:
     query_lower = query.lower()
-    for doc in documents:
+    terms = query_lower.split()
+    out: list[dict] = []
+    for src_doc in documents:
+        doc = dict(src_doc)
         content = (doc.get("content") or doc.get("title", "")).lower()
-        keyword_hits = sum(1 for word in query_lower.split() if word in content)
-        doc["rerank_score"] = doc.get("score", 0.5) * (1 + 0.2 * keyword_hits)
-        doc["retrieval_score"] = doc.pop("score", 0.5)
-    documents.sort(key=lambda d: d.get("rerank_score", 0), reverse=True)
-    return documents
+        keyword_hits = sum(1 for word in terms if word in content)
+        orig_score = doc.pop("score", 0.5)
+        doc["rerank_score"] = orig_score * (1 + 0.2 * keyword_hits)
+        doc["retrieval_score"] = orig_score
+        out.append(doc)
+    out.sort(key=lambda d: d.get("rerank_score", 0), reverse=True)
+    return out

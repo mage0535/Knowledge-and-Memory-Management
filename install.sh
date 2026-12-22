@@ -6,7 +6,7 @@ set -euo pipefail
 # 为已安装记忆体系统的 AI Agent 添加知识采集和云盘同步能力
 # ============================================================
 
-VERSION="0.2.0"
+VERSION="0.3.0"
 PLUGIN_NAME="Knowledge and Memory Management"
 PLUGIN_DIR="$(cd "$(dirname "$0")" && pwd)"
 AGENT_HOME_OVERRIDE="${AGENT_HOME:-${HERMES_HOME:-}}"
@@ -144,7 +144,15 @@ deploy_dirs() {
     KNOWLEDGE_BASE="${HERMES_HOME}/knowledge"
     
     mkdir -p "$KNOWLEDGE_BASE"/{notes,books,cache,raw,config}
-    mkdir -p "$KNOWLEDGE_BASE/notes"/{personal,shared,archive}
+    if [ -n "${KMM_CATEGORIES:-}" ]; then
+        IFS=',' read -r -a _cats <<< "$KMM_CATEGORIES"
+        for _cat in "${_cats[@]}"; do
+            _cat_trimmed="$(echo "$_cat" | xargs)"
+            [ -n "$_cat_trimmed" ] && mkdir -p "$KNOWLEDGE_BASE/notes/${_cat_trimmed}"
+        done
+    else
+        mkdir -p "$KNOWLEDGE_BASE/notes"/{personal,shared,archive}
+    fi
     mkdir -p "$KNOWLEDGE_BASE/cache"/{web,video,article}
 
     ok "知识库目录: $KNOWLEDGE_BASE"
@@ -226,10 +234,13 @@ deploy_config() {
     CONFIG_DST="${HERMES_HOME}/knowledge/config"
     mkdir -p "$CONFIG_DST"
 
+    if [ -d "$PLUGIN_DIR/configs" ]; then
+        cp -r "$PLUGIN_DIR/configs"/* "$CONFIG_DST/" 2>/dev/null || true
+    fi
     if [ -d "$PLUGIN_DIR/config" ]; then
         cp -r "$PLUGIN_DIR/config"/* "$CONFIG_DST/" 2>/dev/null || true
-        ok "配置模板已部署到: $CONFIG_DST"
     fi
+    ok "配置模板已部署到: $CONFIG_DST"
 }
 
 # ---- 设置定时任务 ----

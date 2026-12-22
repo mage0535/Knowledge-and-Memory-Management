@@ -17,8 +17,8 @@ class CsdnAdapter(ChannelAdapter):
 
         try:
             resp = requests.get(url_or_id, timeout=20, headers={
-                "User-Agent": "KMM/0.1.0",
-                "Accept": "text/html",
+                "User-Agent": "Mozilla/5.0 (X11; Linux x86_64; rv:134.0) Gecko/20100101 Firefox/134.0",
+                "Accept": "text/html,application/xhtml+xml",
             })
             resp.raise_for_status()
         except Exception as exc:
@@ -38,7 +38,12 @@ class CsdnAdapter(ChannelAdapter):
         author = author_elem.get_text(strip=True) if author_elem else ""
 
         main = soup.select_one("#content_views") or soup.select_one("article") or soup.body
+        outbound_links = []
         if main:
+            for a in main.find_all("a", href=True):
+                href = str(a.get("href") or "").strip()
+                if href.startswith(("http://", "https://")):
+                    outbound_links.append({"url": href, "text": a.get_text(" ", strip=True)[:120]})
             for tag in main(["script", "style", "noscript", "aside", "nav", ".recommend-box", ".hide-article-box"]):
                 tag.decompose()
             for tag in main.select("pre code"):
@@ -51,7 +56,7 @@ class CsdnAdapter(ChannelAdapter):
 
         blocks = [{
             "type": "text",
-            "text": f"# {title_text}\nAuthor: {author}\n\n{body[:8000]}",
+            "text": f"# {title_text}\nAuthor: {author}\n\n{body}",
             "order": 0,
             "source_ref": url_or_id,
         }]
@@ -63,6 +68,7 @@ class CsdnAdapter(ChannelAdapter):
             author=author,
             content_blocks=blocks,
             extraction_quality="high" if body else "low",
+            metadata={"outbound_links": outbound_links[:25]},
         )
 
 

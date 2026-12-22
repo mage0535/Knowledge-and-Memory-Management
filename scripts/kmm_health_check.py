@@ -42,7 +42,7 @@ def collect_health() -> dict:
 
     return {
         "generated_at": datetime.now(timezone.utc).isoformat(),
-        "kmm_version": "0.2.0",
+        "kmm_version": "0.3.0",
         "agent_home": str(agent_home),
         "notes_root": str(notes_root),
         "notes": {
@@ -57,6 +57,7 @@ def collect_health() -> dict:
         "services": {
             "gbrain": _check_port(8787),
             "hindsight": _check_port(8890),
+            "kmm_http": _check_port(int(os.environ.get("KMM_SERVICE_PORT", "18860"))),
         },
     }
 

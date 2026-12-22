@@ -1,107 +1,31 @@
 # 工具版本参考
 
-KMM 知识采集管线依赖的工具链版本记录。
+KMM v0.3.0 知识采集与精炼管线推荐/验证的工具链版本（核查日期：2026-12-22）。
 
-## 已验证版本（2026-06-06）
+## 已验证最新版本（2026-12）
 
-### Python 包
+| 包 / 工具 | 版本 | 定位 | 说明 |
+|---|---|---|---|
+| **yt-dlp** | `2026.12.12` | 视频/音频元数据与字幕提取 | 支持代理参数与多平台解析 |
+| **youtube-transcript-api** | `1.2.6` | YouTube 免下载字幕前置引擎 | 极速提取，无需下载音视频 |
+| **faster-whisper** | `1.2.1` | 无字幕视频语音转录 (ASR) | CPU `int8` 推理，替代原 `openai-whisper` |
+| **trafilatura** | `2.4.0` | 网页正文与引用链 Markdown 提取 | `include_links=True, output_format="markdown"` |
+| **scrapling** | `0.5.4` | 反爬与动态页面采集 | 自适应/反检测回落引擎 |
+| **docling** | `2.159.1` | 复杂 PDF/Office/OCR 解析 | `parse_router` 最高优先级（含扫描件识别） |
+| **rapidocr** | `3.10.1` | 视频关键帧与图片轻量 OCR | ONNX Runtime CPU，替代重型 PaddleOCR |
+| **markitdown** | `0.1.10` | Office/HTML/文本统一转换 | 轻量通用转换与兜底 |
+| **scenedetect** | `0.7.4` | 视频镜头切分 | 用于关键帧抽样与时间轴对齐 |
+| **pymupdf** | `2.3` (`fitz`) | 纯文本 PDF 快速兜底提取 | 零重型依赖回落 |
+| **mcp** | `2.4.0` | MCP 协议 SDK | 标准 stdio/HTTP 工具服务 |
+| **rclone** | `v1.76.1` | 云盘同步引擎 | 配合 `KMM_ALLOWED_REMOTE_PREFIXES` 白名单 |
+| **ffmpeg** | `6.1.1+` | 音频抽取与关键帧截图 | 系统 apt 包 |
 
-| 包名 | 版本 | 说明 | 升级前版本 |
-|------|------|------|-----------|
-| yt-dlp | **2026.3.17** | 视频/音频下载引擎 | 2024.4.9 🆙 |
-| scrapling | **0.4.8** | 反检测网页采集框架 | 0.4.7 🆙 |
-| Crawl4AI | 0.8.6 | JS 渲染页面采集 | — |
-| easyocr | 1.7.2 | OCR 文字识别 | — |
-| **github-copilot-sdk** | **1.0.0** | GitHub Copilot Agent SDK 🆕 | — |
-| **paddleocr** | **3.6.0** | 高精度多语言OCR引擎 🆕 | — |
-| openai | 2.38.0 | OpenAI API 客户端 | — |
-| openai-whisper | 20250625 | 语音识别模型 | — |
-| faster-whisper | 1.2.1 | 加速版 Whisper | — |
-| beautifulsoup4 | 4.14.3 | HTML 解析 | — |
-| markdownify | 1.2.2 | HTML→Markdown 转换 | — |
-| trafilatura | 2.0.0 | 网页正文提取 | — |
-| sentence-transformers | 5.4.1 | 文本嵌入向量 | — |
-| opencv-python | 4.10.0.84 | 图像处理 | — |
-| pillow | 12.2.0 | 图像处理 | — |
-| jieba | 0.42.1 | 中文分词 | — |
-| mutagen | 1.46.0 | 音频元数据处理 | — |
-
-### 系统工具
-
-| 工具 | 版本 | 来源 |
-|------|------|------|
-| **trivy** | **0.71.0** | /usr/local/bin/trivy 🆕 |
-| yt-dlp (CLI) | 2026.3.17 | `/usr/local/bin/yt-dlp` → Hermes venv |
-| ffmpeg | 6.1.1 | 系统 apt |
-| tesseract | 5.3.4 | 系统 apt |
-| rclone | v1.74.1 | 系统安装 |
-
-### 工具桥接脚本
-
-| 脚本 | 来源 | 位置 |
-|------|------|------|
-| trivy_bridge.py | aquasecurity/trivy (24k⭐) | $AGENT_HOME/scripts/trivy_bridge.py 🆕 |
-| specify_bridge.py | github/spec-kit (15k⭐) | $AGENT_HOME/scripts/specify_bridge.py 🆕 |
-| copilot_sdk_bridge.py | github/copilot-sdk (9.2k⭐) | $AGENT_HOME/scripts/copilot_sdk_bridge.py 🆕 |
-| paddleocr_bridge.py | PaddlePaddle/PaddleOCR (70k⭐) | $AGENT_HOME/scripts/paddleocr_bridge.py 🆕 |
-
-### 升级记录
-
-| 日期 | 工具 | 旧版本 → 新版本 | 变更类型 |
-|------|------|----------------|----------|
-| 2026-06-06 | 4 个外部工具桥接 | — → 初版 | 🆕 新增外部工具集成 |
-| 2026-06-06 | PaddleOCR | — → 3.6.0 | 🆕 新增高精度 OCR |
-| 2026-06-06 | Copilot SDK | — → 1.0.0 | 🆕 新增 Copilot Agent SDK |
-| 2026-06-06 | trivy | — → 0.71.0 | 🆕 新增安全扫描器 |
-| 2026-06-04 | yt-dlp | 2024.4.9 → 2026.3.17 | 24+ 版本跨越，修复大量网站适配 |
-| 2026-06-04 | scrapling | 0.4.7 → 0.4.8 | 反检测引擎更新 |
-
-## 升级方法
-
-### Python 包
+## 安装与升级
 
 ```bash
-# 进入你的 Python 环境
-export AGENT_HOME="${AGENT_HOME:-$HOME/.hermes}"
+# 核心 + 扩展依赖
+pip install --upgrade yt-dlp youtube-transcript-api trafilatura markitdown[all] mcp
 
-# 升级单个包
-pip install --upgrade yt-dlp scrapling
-
-# 批量升级所有 KMM 相关包
-pip install --upgrade yt-dlp scrapling crawl4ai easyocr openai \
-  beautifulsoup4 markdownify pillow opencv-python trafilatura
+# 全模态与重型解析节点（可选）
+pip install --upgrade scrapling docling rapidocr faster-whisper scenedetect pymupdf
 ```
-
-### 系统工具
-
-```bash
-# ffmpeg / tesseract
-sudo apt update && sudo apt upgrade ffmpeg tesseract-ocr
-
-# rclone
-sudo rclone selfupdate
-
-# yt-dlp CLI 包装自动跟随 venv 版本
-# 无需单独管理
-```
-
-## 版本检测命令
-
-```bash
-# Python 包
-pip list | grep -iE "yt-dlp|scrapling|crawl4ai"
-
-# 系统工具
-yt-dlp --version
-ffmpeg -version | head -1
-tesseract --version | head -1
-rclone version | head -1
-```
-
-## 新增：方法论蒸馏管线（2026-06-07）
-
-| 组件 | 版本/状态 | 说明 |
-|------|-----------|------|
-| distill_methodologies.py | v1.0 | 每日知识→方法论蒸馏工具 |
-| Horizon MCP | active | 知识采集源 (HN + TechCrunch + ArsTechnica) |
-| methodology-cron | 02:00 daily | 采集→蒸馏→gbrain 全自动 |

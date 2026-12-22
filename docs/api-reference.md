@@ -1,12 +1,33 @@
 # KMM API Reference
 
-Version 0.1.0
+Version 0.3.0
+
+## Unified Pipeline & Taxonomy (v0.3.0)
+
+### `ingest_link(url_or_path, *, category=None, topic=None, expand_citations_flag=True, enrich_local_flag=True, enrich_web_flag=False, use_llm=True, sync_remote=None, dry_run=False) -> dict`
+
+End-to-end link/document ingestion: extraction -> depth-1 outbound citation expansion -> local/web enrichment -> closed-set taxonomy classification -> structured Obsidian note `<notes_root>/<category>/<topic>/<topic>.md` -> optional allowlisted cloud sync.
+
+### `classify_category(title, content="", *, requested_category=None, config=None) -> tuple[str, float, str]`
+
+Enforce closed-set category selection from `KMM_TAXONOMY_FILE` / `KMM_CATEGORIES`. Raises `ValueError` for unauthorized explicit categories and falls back to `fallback_category` when confidence is below threshold.
+
+### `validate_remote_target(remote_target, *, allowed_prefixes=None) -> str`
+
+Validate `remote:path` syntax, reject path traversal/quotes, and enforce `KMM_ALLOWED_REMOTE_PREFIXES`.
 
 ## knowledge_collector
 
 ### `collect_web(url, strategy="auto") -> CollectionResult`
 
 Collect web page content and generate a structured note.
+
+Runtime routing path:
+
+- source-specific channel adapter when the URL matches a supported platform
+- `trafilatura` when installed
+- `readability-lxml` when installed
+- BeautifulSoup fallback
 
 ```python
 from knowledge_collector import collect_web
@@ -17,7 +38,7 @@ print(result.note_path)  # path to generated note
 | Param | Type | Default | Description |
 |-------|------|---------|-------------|
 | `url` | str | required | Target URL |
-| `strategy` | str | `"auto"` | auto / simple_page / dynamic_page / anti_bot_page |
+| `strategy` | str | `"auto"` | auto / simple_page / dynamic_page / anti_bot_page / batch_site |
 
 Returns `CollectionResult(source_type, title, content_preview, url, note_path, gbrain_slug, extractor, metadata)`.
 
@@ -43,6 +64,13 @@ Returns `CollectionResult` with `metadata.video_id` and `subtitles` fields.
 ### `collect_article(source, keyword) -> CollectionResult`
 
 Collect article content by source platform and keyword or URL.
+
+Keyword mode now performs real discovery before falling back:
+
+- `hackernews`: Algolia HN search API
+- `wechat` / `reddit` / `csdn` / `xiaohongshu`: DuckDuckGo HTML discovery with site filters
+- generic source types: DuckDuckGo HTML discovery
+- if discovery fails, KMM preserves the unresolved search as a structured note
 
 ```python
 from knowledge_collector import collect_article
@@ -256,6 +284,45 @@ Returns `{query, source, local_weight, results, augmented}`.
 ### `AugmentedSearch.list_domains() -> list[dict]`
 
 List available AnySearch vertical domains.
+
+---
+
+## MCP Server
+
+### `python src/mcp_server.py`
+
+Supported transports:
+
+- `KMM_MCP_TRANSPORT=stdio`
+- `KMM_MCP_TRANSPORT=http`
+
+HTTP mode defaults:
+
+- host: `127.0.0.1`
+- port: `9797`
+
+HTTP endpoints:
+
+- `GET /health`
+- `POST /mcp`
+- `POST /rpc`
+
+POST uses the same JSON-RPC request shape as stdio mode:
+
+```json
+{"jsonrpc":"2.0","id":1,"method":"tools/list"}
+```
+
+Tool names:
+
+- `kmm_collect_web`
+- `kmm_collect_article`
+- `kmm_search`
+- `kmm_analyze`
+- `kmm_create_note`
+- `kmm_health`
+- `kmm_list_drives`
+- `kmm_sync_notes`
 
 ---
 

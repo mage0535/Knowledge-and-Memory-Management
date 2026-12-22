@@ -24,12 +24,14 @@ for candidate in (PLUGIN_ROOT, REPO_ROOT / "src"):
     if candidate.exists():
         sys.path.insert(0, str(candidate))
 
-from knowledge_collector.web import collect_web
+from knowledge_collector.web import fetch_url_material
 
 
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--agent-home", default=os.environ.get("AGENT_HOME", ""))
+    parser.add_argument("--strategy", default="auto")
+    parser.add_argument("--json", action="store_true")
     parser.add_argument("url", nargs="?", default="")
     args, _ = parser.parse_known_args()
     if args.agent_home:
@@ -39,8 +41,9 @@ def main() -> int:
     if not args.url:
         print("usage: knowledge_fetch_router.py <url> [--agent-home PATH]", file=sys.stderr)
         return 1
-    result = collect_web(args.url)
-    print(json.dumps(result.__dict__, ensure_ascii=False, indent=2))
+    result = fetch_url_material(args.url, strategy=args.strategy)
+    if args.json or True:
+        print(json.dumps(result, ensure_ascii=False, indent=2))
     return 0
 
 
