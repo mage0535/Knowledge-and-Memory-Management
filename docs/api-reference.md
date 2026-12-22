@@ -24,10 +24,19 @@ Collect web page content and generate a structured note.
 
 Runtime routing path:
 
-- source-specific channel adapter when the URL matches a supported platform
+- 10 source-specific channel adapters (`x`, `github`, `zhihu`, `juejin`, `arxiv`, `hackernews`, `wechat`, `reddit`, `csdn`, `xiaohongshu`) when the URL matches a supported platform
 - `trafilatura` when installed
 - `readability-lxml` when installed
-- BeautifulSoup fallback
+- `scrapling` / `curl_cffi` Chrome TLS impersonation fallback
+- `r.jina.ai` Markdown reader fallback (disable via `KMM_DISABLE_JINA_READER=1`)
+- BeautifulSoup fallback with JS-shell / anti-bot verification guard (`RuntimeError` raised cleanly if blocked)
+
+Supported environment variables for ingestion & video routing:
+
+- `KMM_SYNC_REMOTE`: default cloud destination for live `ingest_link` immediate sync (must match `KMM_ALLOWED_REMOTE_PREFIXES`)
+- `KMM_VIDEO_PROXY` / `KMM_CN_VIDEO_PROXY`: optional separate proxy for international (`youtube`, `tiktok`) vs. CN domestic (`bilibili`, `douyin`, `kuaishou`, default direct) video platforms
+- `KMM_YOUTUBE_COOKIES_FILE`, `KMM_TIKTOK_COOKIES_FILE`, `KMM_DOUYIN_COOKIES_FILE`, `KMM_BILIBILI_COOKIES_FILE`, `KMM_KUAISHOU_COOKIES_FILE`, `KMM_ZHIHU_COOKIE_FILE`: optional path to Netscape/JSON cookie files kept outside the repository
+- `KMM_DISABLE_JINA_READER=1`: disable remote `r.jina.ai` fallback when running strictly offline
 
 ```python
 from knowledge_collector import collect_web

@@ -116,6 +116,13 @@ def ingest_link(
         include_keyframes=include_keyframes,
     )
 
+    if source_kind == "video":
+        vmeta = extracted.get("metadata") or {}
+        if not vmeta.get("_metadata_ok") and not (extracted.get("transcript") or "").strip():
+            plat = vmeta.get("platform") or "video"
+            reason = vmeta.get("extraction_error") or "failed to extract video metadata or transcript"
+            raise RuntimeError(f"Video extraction failed ({plat}): {reason}")
+
     title = extracted["title"]
     content = extracted["content"]
     raw_links = (extracted.get("metadata") or {}).get("outbound_links") or []

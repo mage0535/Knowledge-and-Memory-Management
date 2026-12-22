@@ -19,7 +19,7 @@
 
 ## What's New in v0.3.0
 
-- **Unified Ingestion Pipeline (`ingest_link`)**: Single entry point for web, video, article, and document inputs — full extraction -> depth-1 outbound citation expansion -> local KB wikilink & web enrichment -> closed-set taxonomy classification -> structured Obsidian Markdown output (`<Category>/<Topic>/<Topic>.md`).
+- **Unified Ingestion Pipeline (`ingest_link`)**: Single entry point for web, social posts, academic papers, videos, and documents — 10 dedicated channel adapters (**X/Twitter incl. X Long Articles, GitHub, Zhihu, Juejin, arXiv, Reddit JSON/RSS, Hacker News, WeChat, CSDN, Xiaohongshu**) + `trafilatura`/`readability`/`curl_cffi`/Scrapling/`r.jina.ai` with JS-shell & CAPTCHA block detection -> 5-platform video extraction (**YouTube, Bilibili, Douyin, TikTok, Kuaishou** with short-link resolution, CN-direct vs. international proxy routing, subtitles + `faster-whisper` ASR + RapidOCR keyframes) -> depth-1 citation expansion -> local KB wikilinks & web enrichment -> closed-set taxonomy classification -> structured Obsidian Markdown output (`<Category>/<Topic>/<Topic>.md`).
 - **Closed-Set Taxonomy & Remote Path Guardrails**: Configured via `KMM_TAXONOMY_FILE` (template in `configs/taxonomy.example.yaml`) and `KMM_ALLOWED_REMOTE_PREFIXES` to prevent directory proliferation or unauthorized cloud writes.
 - **Upgraded Extraction Stack**: `trafilatura` Markdown mode with `include_links=True`, Scrapling anti-bot fallback, full `yt-dlp` VTT timestamps + `youtube-transcript-api` + `faster-whisper` ASR fallback, `RapidOCR` + timestamp-aligned scene keyframes, and `Docling` OCR PDF routing.
 - **Shared Loopback Service & MCP v2**: `src/http_service.py` + `scripts/kmm_mcp_proxy.py` + 13 MCP tools in `src/mcp_server.py` with standard `initialize` handshake and Bearer auth.
@@ -79,7 +79,9 @@ Collection Layer (40+ tools)  →  Analysis Layer (AI)  →  Storage Layer (3-ti
 | **web_extract** | Built-in | ⭐⭐ | Pure HTTP content extraction |
 | **ripgrep_kb_scan** | Script | ⭐⭐ | Knowledge base dedup pre-screening |
 
-### 🎬 Video Collection (12 tools)
+### 🎬 Video Collection (5 platforms + 12 tools)
+
+Supports **YouTube** (`youtu.be`, `/shorts`), **Bilibili** (`b23.tv`), **Douyin** (`v.douyin.com`), **TikTok** (`vm/vt.tiktok.com`), and **Kuaishou** (`v.kuaishou.com`) with automatic CN-direct vs. international proxy routing (`KMM_VIDEO_PROXY`), `--js-runtimes node`, optional platform cookie env vars (`KMM_*_COOKIES_FILE`), SSR fallback, subtitles, `faster-whisper` ASR (with `ffmpeg` 16kHz PCM decode & `local_files_only` fast path), and optional RapidOCR keyframes.
 
 | Tool | Type | Rating | Use Case |
 |------|------|--------|----------|

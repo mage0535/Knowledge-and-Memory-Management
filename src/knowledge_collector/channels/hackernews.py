@@ -2,12 +2,11 @@
 
 from __future__ import annotations
 
-import json
-import time
-from urllib.error import URLError
-from urllib.request import Request, urlopen
+import re
 
 from . import ChannelAdapter, ChannelContent, register_adapter
+from ._http import extract_markdown_links, http_get_json
+
 
 HN_BASE = "https://hacker-news.firebaseio.com/v0"
 CACHE_TTL = 300
@@ -36,8 +35,10 @@ class HackerNewsAdapter(ChannelAdapter):
         published_at = _format_time(story.get("time"))
 
         body = story.get("text") or ""
+        outbound_links: list[dict[str, str]] = []
         if url:
-            body = f"{body}\n\nSource: {url}"
+            body = f"{body}\n\nSource: {url}".strip()
+            outbound_links.append({"url": url, "text": str(title)[:120]})
 
         kids = story.get("kids", [])[:max_comments]
         comments = []
@@ -46,12 +47,12 @@ class HackerNewsAdapter(ChannelAdapter):
             if kid and not kid.get("deleted"):
                 comments.append({
                     "by": kid.get("by", ""),
-                    "text": (kid.get("text") or "")[:240],
+                    "text": (kid.get("text") or "")[:400],
                 })
 
         blocks = [{
             "type": "text",
-            "text": f"# {title}\n\nAuthor: {author} | Score: {score} | Comments: {descendants}\n\n{body}",
+            "text": f"# {title}\n\nAuthor: {author} | Score: {score} | Comments: {descendants}\n\n{body}".strip(),
             "order": 0,
         }]
         for i, comment in enumerate(comments):
@@ -61,6 +62,7 @@ class HackerNewsAdapter(ChannelAdapter):
                 "order": i + 1,
                 "source_ref": f"hn:{item_id}#c{i}",
             })
+            outbound_links.extend(extract_markdown_links(comment["text"]))
 
         return ChannelContent(
             source_platform="hackernews",
@@ -76,13 +78,13 @@ class HackerNewsAdapter(ChannelAdapter):
                 "score": score,
                 "descendants": descendants,
                 "comment_count": len(comments),
+                "outbound_links": outbound_links[:25],
             },
         )
 
     @staticmethod
     def _extract_id(raw: str) -> str:
-        import re
-        match = re.search(r"(?:id=)?(\d{6,})", raw)
+        match = re.search(r"(?:id=)?(\d+)", raw)
         if match:
             return match.group(1)
         return raw.strip()
@@ -90,9 +92,9 @@ class HackerNewsAdapter(ChannelAdapter):
     @staticmethod
     def _fetch_json(url: str) -> dict | None:
         try:
-            with urlopen(Request(url), timeout=10) as resp:
-                return json.loads(resp.read().decode("utf-8"))
-        except (URLError, TimeoutError, json.JSONDecodeError):
+            data = http_get_json(url, timeout=12)
+            return data if isinstance(data, dict) else None
+        except Exception:
             return None
 
 

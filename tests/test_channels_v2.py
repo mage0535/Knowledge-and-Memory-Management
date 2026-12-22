@@ -1,0 +1,403 @@
+"""Offline mocked tests for multi-channel web/social adapters, anti-shell guard, and 5-platform video routing."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+import sys
+
+import pytest
+
+
+REPO = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(REPO / "src"))
+sys.path.insert(0, str(REPO / "scripts"))
+
+
+def test_x_adapter_long_article_entity_list_and_fallback(monkeypatch):
+    from knowledge_collector.channels import CHANNEL_REGISTRY
+    from knowledge_collector.channels import x as x_mod
+
+    assert "x" in CHANNEL_REGISTRY
+    adapter = CHANNEL_REGISTRY["x"]
+    assert adapter.can_handle("https://x.com/0xlangeai/status/2133135007782940765")
+    assert adapter.can_handle("https://twitter.com/user/status/123456")
+
+    text_sample = "ESP32 入门极低成本，参考开源固件仓库"
+    fx_payload = {
+        "code": 200,
+        "tweet": {
+            "url": "https://x.com/0xlangeai/status/2133135007782940765",
+            "text": "",
+            "created_at": "Sun Dec 20 10:00:00 +0000 2026",
+            "lang": "zh",
+            "likes": 500,
+            "retweets": 100,
+            "views": 20000,
+            "author": {"name": "蓝哥AI", "screen_name": "0xlangeai"},
+            "article": {
+                "title": "从 29 元 ESP32 到进阶 RK3576：桌面 AI 机器人选型指南",
+                "cover_media": {"media_info": {"original_img_url": "https://pbs.twimg.com/media/cover.jpg"}},
+                "content": {
+                    "blocks": [
+                        {"type": "header-two", "text": "硬件方案对比", "entityRanges": []},
+                        {
+                            "type": "unordered-list-item",
+                            "text": text_sample,
+                            "entityRanges": [{"key": 0, "offset": text_sample.index("开源固件仓库"), "length": len("开源固件仓库")}],
+                        },
+                        {"type": "ordered-list-item", "text": "语音识别选型", "entityRanges": []},
+                        {"type": "ordered-list-item", "text": "舵机与外壳清单", "entityRanges": []},
+                        {"type": "blockquote", "text": "避坑提示：先确认供电纹波。", "entityRanges": []},
+                    ],
+                    "entityMap": [
+                        {"key": "0", "value": {"type": "LINK", "data": {"url": "https://github.com/78/xiaozhi-esp32"}}},
+                        {"key": "1", "value": {"type": "LINK", "data": {"url": "https://arxiv.org/abs/2401.00001"}}},
+                    ],
+                },
+            },
+        },
+    }
+
+    monkeypatch.setattr(x_mod, "http_get_json", lambda url, timeout=20: fx_payload)
+    content = adapter.fetch("https://x.com/0xlangeai/status/2133135007782940765")
+    assert content.extraction_quality == "high"
+    assert "从 29 元 ESP32" in content.title
+    assert "蓝哥AI (@0xlangeai)" == content.author
+    body = content.content_blocks[0]["text"]
+    assert "## 硬件方案对比" in body
+    assert "- ESP32 入门极低成本，参考[开源固件仓库](https://github.com/78/xiaozhi-esp32)" in body
+    assert "1. 语音识别选型" in body
+    assert "2. 舵机与外壳清单" in body
+    assert "> 避坑提示：先确认供电纹波。" in body
+    links = [x["url"] for x in content.metadata["outbound_links"]]
+    assert "https://github.com/78/xiaozhi-esp32" in links
+    assert "https://arxiv.org/abs/2401.00001" in links
+
+    # Fallback fxtwitter -> vxtwitter when fxtwitter raises
+    def fake_json_vx(url, timeout=20):
+        if "fxtwitter" in url:
+            raise RuntimeError("fx 502")
+        return {
+            "user_name": "Tester",
+            "user_screen_name": "tester",
+            "text": "Fallback tweet body with https://github.com/org/repo",
+            "tweetURL": "https://x.com/tester/status/999",
+        }
+
+    monkeypatch.setattr(x_mod, "http_get_json", fake_json_vx)
+    vx_res = adapter.fetch("https://x.com/tester/status/999")
+    assert vx_res.extraction_quality == "high"
+    assert "Fallback tweet body" in vx_res.content_blocks[0]["text"]
+
+
+def test_github_adapter_uses_raw_and_html_without_api(monkeypatch):
+    from knowledge_collector.channels import github as gh_mod
+
+    monkeypatch.delenv("GITHUB_TOKEN", raising=False)
+    monkeypatch.delenv("GH_TOKEN", raising=False)
+    adapter = gh_mod.GitHubAdapter()
+    assert adapter.can_handle("https://github.com/mage0535/Knowledge-and-Memory-Management")
+
+    seen_urls: list[str] = []
+
+    def fake_http_get(url, timeout=20, impersonate=False, **kwargs):
+        seen_urls.append(url)
+        if "api.github.com" in url:
+            raise AssertionError("should not call api.github.com without token")
+        if url.startswith("https://github.com/"):
+            return (
+                200,
+                url,
+                '<html><head><meta name="description" content="KMM Project"></head><body>'
+                '<a class="topic-tag">knowledge-management</a></body></html>',
+            )
+        if url.endswith("HEAD/README.md"):
+            return 200, url, "# KMM Repo\n\nSee [Paper](https://arxiv.org/abs/2312.10997) for details."
+        raise RuntimeError("not found")
+
+    monkeypatch.setattr(gh_mod, "http_get", fake_http_get)
+    res = adapter.fetch("https://github.com/mage0535/Knowledge-and-Memory-Management")
+    assert res.extraction_quality == "high"
+    assert "KMM Project" in res.content_blocks[0]["text"]
+    assert not any("api.github.com" in u for u in seen_urls)
+    assert any(l["url"] == "https://arxiv.org/abs/2312.10997" for l in res.metadata["outbound_links"])
+
+    # Blob -> raw.githubusercontent.com
+    blob_res = adapter.fetch("https://github.com/org/repo/blob/main/docs/HEAD/README.md")
+    assert blob_res.extraction_quality == "high"
+
+
+def test_zhihu_juejin_arxiv_reddit_wechat_adapters(monkeypatch):
+    from knowledge_collector.channels import arxiv as arxiv_mod
+    from knowledge_collector.channels import juejin as juejin_mod
+    from knowledge_collector.channels import reddit as reddit_mod
+    from knowledge_collector.channels import wechat as wechat_mod
+    from knowledge_collector.channels import zhihu as zhihu_mod
+
+    # 1. Zhihu: initialData & block detection
+    zh = zhihu_mod.ZhihuAdapter()
+    init_json = json.dumps({
+        "initialState": {
+            "entities": {
+                "articles": {
+                    "123": {
+                        "title": "Agent 记忆设计详解",
+                        "author": {"name": "技术专栏"},
+                        "content": '<p>核心参考 <a href="https://github.com/org/mem">Mem Repo</a></p>',
+                    }
+                }
+            }
+        }
+    })
+    monkeypatch.setattr(
+        zhihu_mod,
+        "http_get",
+        lambda *a, **kw: (200, a[0], f'<html><body><script id="js-initialData">{init_json}</script></body></html>'),
+    )
+    zh_ok = zh.fetch("https://zhuanlan.zhihu.com/p/123")
+    assert zh_ok.extraction_quality == "high"
+    assert zh_ok.title == "Agent 记忆设计详解"
+    assert zh_ok.metadata["outbound_links"][0]["url"] == "https://github.com/org/mem"
+
+    monkeypatch.setattr(zhihu_mod, "http_get", lambda *a, **kw: (200, a[0], "<html><title>安全验证</title><body>请完成安全验证</body></html>"))
+    zh_blocked = zh.fetch("https://zhuanlan.zhihu.com/p/456")
+    assert zh_blocked.extraction_quality == "failed"
+    assert zh_blocked.metadata["blocked"] is True
+
+    # 2. Juejin: API Markdown
+    jj = juejin_mod.JuejinAdapter()
+    monkeypatch.setattr(
+        juejin_mod,
+        "http_post_json",
+        lambda *a, **kw: {
+            "data": {
+                "article_info": {
+                    "title": "掘金深入 RAG 实践",
+                    "mark_content": "## 引言\n\n参考 [Docs](https://docs.python.org/3/)",
+                },
+                "author_user_info": {"user_name": "掘金作者"},
+            }
+        },
+    )
+    jj_ok = jj.fetch("https://juejin.cn/post/7321000000000000001")
+    assert jj_ok.extraction_quality == "high"
+    assert jj_ok.author == "掘金作者"
+    assert jj_ok.metadata["outbound_links"][0]["url"] == "https://docs.python.org/3/"
+
+    # 3. arXiv: Atom XML + HTML sections
+    ax = arxiv_mod.ArxivAdapter()
+    atom_xml = """<?xml version="1.0" encoding="UTF-8"?>
+    <feed xmlns="http://www.w3.org/2005/Atom">
+      <entry>
+        <title>Retrieval Augmented Generation Survey</title>
+        <summary>We survey RAG techniques in detail.</summary>
+        <published>2024-01-01T00:00:00Z</published>
+        <author><name>Alice Smith</name></author>
+        <category term="cs.CL"/>
+      </entry>
+    </feed>"""
+
+    def fake_ax_get(url, timeout=20, **kw):
+        if "export.arxiv.org" in url:
+            return 200, url, atom_xml
+        return 200, url, '<html><body><article class="ltx_document"><h2>1 Introduction</h2><p>RAG improves factuality across benchmarks.</p></article></body></html>'
+
+    monkeypatch.setattr(arxiv_mod, "http_get", fake_ax_get)
+    ax_ok = ax.fetch("https://arxiv.org/pdf/2312.10997.pdf")
+    assert ax_ok.extraction_quality == "high"
+    assert ax_ok.title == "Retrieval Augmented Generation Survey"
+    assert "RAG improves factuality" in ax_ok.content_blocks[0]["text"]
+
+    # 4. Reddit: RSS fallback when .json fails
+    rd = reddit_mod.RedditAdapter()
+    rss_xml = """<?xml version="1.0" encoding="UTF-8"?>
+    <feed xmlns="http://www.w3.org/2005/Atom">
+      <title>LocalLLaMA Discussion</title>
+      <entry>
+        <title>Best quantization settings</title>
+        <author><name>/u/alice</name></author>
+        <updated>2026-01-01T00:00:00Z</updated>
+        <content type="html">&lt;p&gt;Check &lt;a href="https://github.com/ggerganov/llama.cpp"&gt;llama.cpp&lt;/a&gt; benchmarks.&lt;/p&gt;</content>
+      </entry>
+    </feed>"""
+
+    def fake_rd_get(url, timeout=18, **kw):
+        if url.endswith(".json"):
+            raise RuntimeError("403 Blocked")
+        return 200, url, rss_xml
+
+    monkeypatch.setattr(reddit_mod, "http_get", fake_rd_get)
+    rd_ok = rd.fetch("https://www.reddit.com/r/LocalLLaMA/comments/abc123/test/")
+    assert rd_ok.extraction_quality == "medium"
+    assert rd_ok.metadata["via"] == "rss"
+    assert rd_ok.metadata["outbound_links"][0]["url"] == "https://github.com/ggerganov/llama.cpp"
+
+    # 5. WeChat: block detection
+    wc = wechat_mod.WechatAdapter()
+    monkeypatch.setattr(wechat_mod, "http_get", lambda *a, **kw: (200, a[0], "<html><body>当前环境异常，完成验证后即可继续访问</body></html>"))
+    wc_blocked = wc.fetch("https://mp.weixin.qq.com/s/test123")
+    assert wc_blocked.extraction_quality == "failed"
+    assert wc_blocked.metadata["blocked"] is True
+
+
+def test_web_anti_shell_and_jina_fallback(monkeypatch):
+    from knowledge_collector import web as web_mod
+
+    monkeypatch.delenv("KMM_DISABLE_JINA_READER", raising=False)
+
+    assert web_mod._is_blocked_or_js_shell("X", "We've detected that JavaScript is disabled in this browser. Please enable JavaScript.")
+    assert web_mod._is_blocked_or_js_shell("Blocked", "Whoa there, pardner! You've been blocked by network security.")
+    long_article = "JavaScript is disabled in some legacy browsers, however " + ("detailed technical analysis " * 60)
+    assert not web_mod._is_blocked_or_js_shell("Deep JS Guide", long_article)
+
+    monkeypatch.setattr("knowledge_collector.channels.CHANNEL_REGISTRY", {})
+    monkeypatch.setattr(web_mod, "_extract_via_scrapling", lambda url, html="": {"ok": False, "error": "skip"})
+
+    def fake_get(url, timeout=20, headers=None, **kw):
+        if url.startswith("https://r.jina.ai/"):
+            return type(
+                "R",
+                (),
+                {
+                    "text": "Title: Recovered Dynamic Article\nMarkdown Content:\n" + ("Rich recovered markdown content about systems. " * 6),
+                    "raise_for_status": lambda self: None,
+                },
+            )()
+        return type(
+            "R",
+            (),
+            {
+                "text": "<html><head><title>X</title></head><body><p>JavaScript is disabled in this browser.</p></body></html>",
+                "raise_for_status": lambda self: None,
+            },
+        )()
+
+    monkeypatch.setattr(web_mod.requests, "get", fake_get)
+    res = web_mod.fetch_url_material("https://dynamic.example.com/post")
+    assert res["extractor"] == "jina_reader"
+    assert res["title"] == "Recovered Dynamic Article"
+
+    # When everything stays blocked, raise RuntimeError instead of saving garbage
+    monkeypatch.setenv("KMM_DISABLE_JINA_READER", "1")
+    with pytest.raises(RuntimeError, match="blocked"):
+        web_mod.fetch_url_material("https://dynamic.example.com/post")
+
+
+def test_video_platform_detection_proxy_routing_and_ssr(monkeypatch, tmp_path: Path):
+    from knowledge_collector import pipeline as pipe_mod
+    from knowledge_collector import video as vid_mod
+
+    # All 5 platforms + short links
+    assert vid_mod.detect_platform("https://www.youtube.com/shorts/xyz123") == "youtube"
+    assert vid_mod.detect_platform("https://youtu.be/xyz123") == "youtube"
+    assert vid_mod.detect_platform("https://www.bilibili.com/video/BV11cZFYxE3W") == "bilibili"
+    assert vid_mod.detect_platform("https://b23.tv/abc123") == "bilibili"
+    assert vid_mod.detect_platform("https://www.douyin.com/video/7400000000") == "douyin"
+    assert vid_mod.detect_platform("https://v.douyin.com/iXyZ123/") == "douyin"
+    assert vid_mod.detect_platform("https://www.tiktok.com/@user/video/6718335") == "tiktok"
+    assert vid_mod.detect_platform("https://vm.tiktok.com/ZMe123/") == "tiktok"
+    assert vid_mod.detect_platform("https://www.kuaishou.com/short-video/3xabc") == "kuaishou"
+    assert vid_mod.detect_platform("https://v.kuaishou.com/abc123") == "kuaishou"
+    assert pipe_mod.detect_source_kind("https://v.douyin.com/iXyZ123/") == "video"
+    assert pipe_mod.detect_source_kind("https://v.kuaishou.com/abc123") == "video"
+
+    # Platform proxy split: CN direct even when HTTPS_PROXY / KMM_VIDEO_PROXY set
+    monkeypatch.setenv("HTTPS_PROXY", "socks5h://127.0.0.1:2080")
+    monkeypatch.setenv("KMM_VIDEO_PROXY", "socks5h://127.0.0.1:21080")
+    monkeypatch.delenv("KMM_CN_VIDEO_PROXY", raising=False)
+    assert vid_mod._resolve_proxy_for_platform("bilibili") == ""
+    assert vid_mod._resolve_proxy_for_platform("douyin") == ""
+    assert vid_mod._resolve_proxy_for_platform("kuaishou") == ""
+    assert vid_mod._resolve_proxy_for_platform("youtube") == "socks5h://127.0.0.1:21080"
+    assert vid_mod._resolve_proxy_for_platform("tiktok") == "socks5h://127.0.0.1:21080"
+
+    ck = tmp_path / "yt_cookies.txt"
+    ck.write_text("# Netscape HTTP Cookie File\n", encoding="utf-8")
+    monkeypatch.setenv("KMM_YOUTUBE_COOKIES_FILE", str(ck))
+    monkeypatch.setattr(vid_mod.shutil, "which", lambda name: "/usr/bin/node" if name == "node" else None)
+
+    yt_cmd = vid_mod._base_ytdlp_cmd(platform="youtube")
+    assert "--proxy" in yt_cmd and "socks5h://127.0.0.1:21080" in yt_cmd
+    assert "--js-runtimes" in yt_cmd and "node" in yt_cmd
+    assert "--cookies" in yt_cmd and str(ck) in yt_cmd
+
+    bili_cmd = vid_mod._base_ytdlp_cmd(platform="bilibili")
+    assert "--proxy" in bili_cmd and "" in bili_cmd
+
+    # Even if yt-dlp is missing from systemd PATH, _ytdlp_prefix resolves sibling or python -m yt_dlp
+    monkeypatch.setattr(vid_mod.shutil, "which", lambda name: None)
+    prefix = vid_mod._ytdlp_prefix()
+    assert prefix[-1] in {"yt-dlp", "yt_dlp"}
+
+    # Verify _decode_audio_pcm feeds float32 numpy samples when ffmpeg succeeds
+    sample_audio = tmp_path / "demo.m4a"
+    sample_audio.write_bytes(b"fake")
+    monkeypatch.setattr(vid_mod, "_ffmpeg_bin", lambda: "/usr/bin/ffmpeg")
+    pcm_bytes = b"\x00\x00\x00\x00" * 16
+    monkeypatch.setattr(
+        vid_mod.subprocess,
+        "run",
+        lambda *a, **kw: type("R", (), {"returncode": 0, "stdout": pcm_bytes, "stderr": b""})(),
+    )
+    decoded = vid_mod._decode_audio_pcm(sample_audio)
+    try:
+        import numpy as _np  # noqa: F401
+        assert len(decoded) == 16
+    except ImportError:
+        assert decoded == str(sample_audio)
+
+    # _get_whisper_model tries local_files_only=True first so offline/SOCKS envs load cached model cleanly
+    import types
+
+    seen_calls = []
+
+    class FakeWhisperModel:
+        def __init__(self, size, device="cpu", compute_type="int8", local_files_only=False):
+            seen_calls.append((size, local_files_only))
+
+    vid_mod._WHISPER_CACHE.clear()
+    monkeypatch.setitem(sys.modules, "faster_whisper", types.SimpleNamespace(WhisperModel=FakeWhisperModel))
+    try:
+        m = vid_mod._get_whisper_model("small")
+        assert isinstance(m, FakeWhisperModel)
+        assert seen_calls == [("small", True)]
+    finally:
+        vid_mod._WHISPER_CACHE.clear()
+
+    # Kuaishou SSR fallback extracts metadata + direct MP4 URL
+    apollo_state = json.dumps({
+        "VisionVideoDetailPhoto:3xabc": {
+            "caption": "快手 RK3576 实测拆解",
+            "photoUrl": "https://cdn.example.com/ks_demo.mp4",
+            "duration": 95000,
+            "userName": "硬件阿飞",
+        }
+    })
+    monkeypatch.setattr(
+        vid_mod,
+        "http_get",
+        lambda *a, **kw: (200, "https://www.kuaishou.com/short-video/3xabc", f"<html><script>window.__APOLLO_STATE__={apollo_state};</script></html>"),
+    )
+    ks_meta = vid_mod.extract_metadata("https://www.kuaishou.com/short-video/3xabc")
+    assert ks_meta["_metadata_ok"] is True
+    assert ks_meta["title"] == "快手 RK3576 实测拆解"
+    assert ks_meta["uploader"] == "硬件阿飞"
+    assert ks_meta["_direct_media_url"] == "https://cdn.example.com/ks_demo.mp4"
+
+    # ingest_link rejects totally failed video extraction cleanly
+    monkeypatch.setattr(
+        vid_mod,
+        "extract_metadata",
+        lambda url, proxy=None: {
+            "title": url,
+            "id": "bad1",
+            "_canonical_url": url,
+            "_platform": "youtube",
+            "_metadata_ok": False,
+            "_extraction_error": "youtube_bot_check_requires_cookies_or_residential_ip",
+        },
+    )
+    monkeypatch.setattr(vid_mod, "extract_subtitles", lambda url, languages=None, proxy=None: [])
+    with pytest.raises(RuntimeError, match="youtube_bot_check"):
+        pipe_mod.ingest_link("https://www.youtube.com/watch?v=bad1", dry_run=True)

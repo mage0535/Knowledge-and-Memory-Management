@@ -187,16 +187,20 @@ def extract_remote_video_timeline(
     segments: list[dict[str, Any]] | None = None,
     max_frames: int = 10,
     proxy: str = "",
+    platform: str = "generic",
+    cookies_file: str | None = None,
 ) -> list[dict[str, Any]]:
     """Download low-res video (<=480p) briefly into TemporaryDirectory, extract scene OCR chunks, then delete video."""
+    from .video import _base_ytdlp_cmd, _resolve_proxy_for_platform, _subprocess_env_for_platform
+
+    resolved_proxy = _resolve_proxy_for_platform(platform, proxy or None) if proxy else _resolve_proxy_for_platform(platform)
+    sub_env = _subprocess_env_for_platform(platform, resolved_proxy)
     with tempfile.TemporaryDirectory(prefix="kmm-vid-") as tmpdir:
-        cmd = ["yt-dlp"]
-        if proxy:
-            cmd.extend(["--proxy", proxy])
+        cmd = _base_ytdlp_cmd(resolved_proxy, platform=platform, cookies_file=cookies_file)
         cmd.extend(
             [
                 "-f",
-                "worst[height<=480]/best[height<=480]/best",
+                "bv*[height<=480]+ba/b[height<=480]/worst[height<=480]/best",
                 "--max-filesize",
                 "120M",
                 "--no-playlist",
@@ -206,7 +210,7 @@ def extract_remote_video_timeline(
             ]
         )
         try:
-            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=120, env=sub_env)
             if proc.returncode != 0:
                 return []
         except (FileNotFoundError, subprocess.TimeoutExpired, OSError):

@@ -1,4 +1,4 @@
-"""Web collection with real routing across channel adapters, Scrapling, Trafilatura, Readability, and BS4."""
+"""Web collection with real routing across channel adapters, Scrapling, Jina Reader, Trafilatura, Readability, and BS4."""
 
 from __future__ import annotations
 
@@ -12,6 +12,7 @@ import requests
 from bs4 import BeautifulSoup
 
 from runtime_support import CollectionResult
+from .channels._http import extract_markdown_links, is_no_proxy_host
 from .note_generator import generate_note
 
 
@@ -21,6 +22,35 @@ DEFAULT_HEADERS = {
     "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
 }
 
+SHELL_OR_BLOCK_MARKERS = (
+    "javascript is disabled",
+    "javascript is not available",
+    "enable javascript",
+    "please enable js",
+    "just a moment...",
+    "attention required! | cloudflare",
+    "verify you are human",
+    "pardon our interruption",
+    "you've been blocked",
+    "blocked by network security",
+    "whoa there, pardner",
+    "403: forbidden",
+    "access denied",
+    "robot check",
+    "安全验证",
+    "当前环境异常",
+    "请开启javascript",
+)
+
+
+def _is_blocked_or_js_shell(title: str, text: str) -> bool:
+    """Detect JS-disabled placeholders, CAPTCHA gates, and WAF challenge pages without false positives on real articles."""
+    stripped = (text or "").strip()
+    if len(stripped) >= 900:
+        return False
+    combined = f"{title or ''}\n{stripped}".lower()
+    return any(marker in combined for marker in SHELL_OR_BLOCK_MARKERS)
+
 
 class WebCollector:
     """Collect web content through a real fetch-and-extract routing chain."""
@@ -29,7 +59,12 @@ class WebCollector:
         "scrapling": {
             "type": "python_or_mcp",
             "level": "high",
-            "description": "Anti-bot HTTP/stealthy fetch engine via Scrapling when installed.",
+            "description": "Anti-bot HTTP/stealthy fetch engine via Scrapling and curl_cffi TLS impersonation.",
+        },
+        "jina_reader": {
+            "type": "http_reader",
+            "level": "high",
+            "description": "Jina Reader Markdown extraction fallback for JS-heavy and dynamic web apps.",
         },
         "chrome_devtools": {
             "type": "optional_mcp",
@@ -84,10 +119,10 @@ class WebCollector:
     }
 
     STRATEGY = {
-        "auto": ["channel_adapter", "trafilatura", "readability", "scrapling", "bs4"],
+        "auto": ["channel_adapter", "trafilatura", "readability", "scrapling", "jina_reader", "bs4"],
         "simple_page": ["trafilatura", "readability", "bs4"],
-        "dynamic_page": ["channel_adapter", "scrapling", "trafilatura", "readability", "bs4"],
-        "anti_bot_page": ["scrapling", "channel_adapter", "trafilatura", "bs4"],
+        "dynamic_page": ["channel_adapter", "scrapling", "jina_reader", "trafilatura", "readability", "bs4"],
+        "anti_bot_page": ["scrapling", "channel_adapter", "jina_reader", "trafilatura", "bs4"],
         "batch_site": ["trafilatura", "bs4"],
     }
 
@@ -140,15 +175,20 @@ def fetch_url_material(url: str, strategy: str = "auto") -> dict[str, Any]:
     except Exception as exc:
         http_error = str(exc)
 
-    if not html and "scrapling" in sequence:
-        scrap_res = _extract_via_scrapling(url, html="")
-        if not scrap_res.get("ok") and http_error and not scrap_res.get("error"):
-            scrap_res["error"] = http_error
-        attempts.append(_attempt_payload("scrapling", scrap_res))
-        if scrap_res.get("ok"):
-            return _finalize_extraction(url, strategy, scrap_res, attempts)
-        if not html:
-            raise RuntimeError(http_error or scrap_res.get("error") or f"failed to fetch {url}")
+    if not html:
+        if "scrapling" in sequence and strategy != "anti_bot_page":
+            scrap_res = _extract_via_scrapling(url, html="")
+            if not scrap_res.get("ok") and http_error and not scrap_res.get("error"):
+                scrap_res["error"] = http_error
+            attempts.append(_attempt_payload("scrapling", scrap_res))
+            if scrap_res.get("ok"):
+                return _finalize_extraction(url, strategy, scrap_res, attempts)
+        if "jina_reader" in sequence:
+            jina_res = _extract_via_jina_reader(url)
+            attempts.append(_attempt_payload("jina_reader", jina_res))
+            if jina_res.get("ok"):
+                return _finalize_extraction(url, strategy, jina_res, attempts)
+        raise RuntimeError(http_error or f"failed to fetch {url}; attempts={attempts}")
 
     outbound_links = _extract_outbound_links(html, url)
 
@@ -156,23 +196,46 @@ def fetch_url_material(url: str, strategy: str = "auto") -> dict[str, Any]:
         extracted = _extract_via_trafilatura(url, html)
         attempts.append(_attempt_payload("trafilatura", extracted))
         if extracted.get("ok") and len(extracted.get("content", "")) >= 120:
-            extracted.setdefault("metadata", {})["outbound_links"] = outbound_links
-            return _finalize_extraction(url, strategy, extracted, attempts)
+            if not _is_blocked_or_js_shell(extracted.get("title", ""), extracted.get("content", "")):
+                extracted.setdefault("metadata", {})["outbound_links"] = outbound_links
+                return _finalize_extraction(url, strategy, extracted, attempts)
+            attempts[-1]["ok"] = False
+            attempts[-1]["error"] = "blocked or JS-shell content detected"
 
     if "readability" in sequence:
         extracted = _extract_via_readability(url, html)
         attempts.append(_attempt_payload("readability", extracted))
         if extracted.get("ok") and len(extracted.get("content", "")) >= 120:
-            extracted.setdefault("metadata", {})["outbound_links"] = outbound_links
-            return _finalize_extraction(url, strategy, extracted, attempts)
-
-    if "scrapling" in sequence and strategy != "anti_bot_page":
-        scrap_res = _extract_via_scrapling(url, html="")
-        attempts.append(_attempt_payload("scrapling", scrap_res))
-        if scrap_res.get("ok"):
-            return _finalize_extraction(url, strategy, scrap_res, attempts)
+            if not _is_blocked_or_js_shell(extracted.get("title", ""), extracted.get("content", "")):
+                extracted.setdefault("metadata", {})["outbound_links"] = outbound_links
+                return _finalize_extraction(url, strategy, extracted, attempts)
+            attempts[-1]["ok"] = False
+            attempts[-1]["error"] = "blocked or JS-shell content detected"
 
     extracted = _extract_via_bs4(url, html)
+    bs_content = (extracted.get("content") or "").strip()
+    is_blocked = _is_blocked_or_js_shell(extracted.get("title", ""), bs_content)
+    # Escalate to anti-bot / JS readers only when blocked or when a large HTML shell yielded negligible text.
+    looks_like_js_app = len(html) >= 800 and len(bs_content) < 80
+    if is_blocked or looks_like_js_app:
+        if "scrapling" in sequence and strategy != "anti_bot_page":
+            scrap_res = _extract_via_scrapling(url, html="")
+            attempts.append(_attempt_payload("scrapling", scrap_res))
+            if scrap_res.get("ok"):
+                return _finalize_extraction(url, strategy, scrap_res, attempts)
+
+        if "jina_reader" in sequence:
+            jina_res = _extract_via_jina_reader(url)
+            attempts.append(_attempt_payload("jina_reader", jina_res))
+            if jina_res.get("ok"):
+                return _finalize_extraction(url, strategy, jina_res, attempts)
+
+    if is_blocked:
+        attempts.append({"engine": "bs4", "ok": False, "error": "blocked or JS-shell content detected"})
+        raise RuntimeError(
+            f"Page blocked, requires JavaScript, or needs login/verification ({url}); "
+            f"title={extracted.get('title', '')!r}"
+        )
     extracted.setdefault("metadata", {})["outbound_links"] = outbound_links
     attempts.append(_attempt_payload("bs4", extracted))
     return _finalize_extraction(url, strategy, extracted, attempts)
@@ -188,7 +251,7 @@ def _response_html(response: Any) -> str:
 
 
 def _http_get(url: str) -> requests.Response:
-    proxy = (os.environ.get("KMM_PROXY") or "").strip()
+    proxy = "" if is_no_proxy_host(url) else (os.environ.get("KMM_PROXY") or "").strip()
     if proxy:
         response = requests.get(
             url,
@@ -261,6 +324,7 @@ def _extract_via_channel_adapter(url: str) -> dict[str, Any]:
     except ImportError as exc:
         return {"ok": False, "error": str(exc)}
 
+    last_error = "no matching channel adapter"
     for platform, adapter in CHANNEL_REGISTRY.items():
         try:
             if not adapter.can_handle(url):
@@ -268,64 +332,161 @@ def _extract_via_channel_adapter(url: str) -> dict[str, Any]:
             content = adapter.fetch(url)
         except Exception as exc:
             return {"ok": False, "error": f"{platform}: {exc}"}
-        if not content or not content.content_blocks:
+        quality = getattr(content, "extraction_quality", "")
+        meta = dict(getattr(content, "metadata", None) or {})
+        if quality == "failed":
+            last_error = f"{platform}: {meta.get('error', 'channel extraction failed')}"
+            continue
+        if not content or not getattr(content, "content_blocks", None):
             continue
         text = "\n\n".join(block.get("text", "") for block in content.content_blocks if block.get("text")).strip()
-        if not text:
+        title = getattr(content, "title", "") or urlparse(url).netloc
+        if not text or _is_blocked_or_js_shell(title, text):
+            last_error = f"{platform}: blocked or empty channel content"
             continue
-        meta = dict(getattr(content, "metadata", None) or {})
         meta.update(
             {
                 "platform": getattr(content, "source_platform", platform),
                 "author": getattr(content, "author", ""),
                 "published_at": getattr(content, "published_at", ""),
-                "extraction_quality": getattr(content, "extraction_quality", ""),
+                "extraction_quality": quality,
             }
         )
         return {
             "ok": True,
-            "title": getattr(content, "title", "") or urlparse(url).netloc,
+            "title": title,
             "content": text,
             "content_blocks": content.content_blocks,
             "extractor": f"channel:{platform}",
             "metadata": meta,
         }
-    return {"ok": False, "error": "no matching channel adapter"}
+    return {"ok": False, "error": last_error}
+
+
+def _extract_html_from_fetched(url: str, raw_html: str, label: str) -> dict[str, Any]:
+    links = _extract_outbound_links(raw_html, url)
+    trafi = _extract_via_trafilatura(url, raw_html)
+    if trafi.get("ok") and not _is_blocked_or_js_shell(trafi.get("title", ""), trafi.get("content", "")):
+        trafi["extractor"] = f"{label}+trafilatura"
+        trafi.setdefault("metadata", {})["outbound_links"] = links
+        return trafi
+    bs = _extract_via_bs4(url, raw_html)
+    if _is_blocked_or_js_shell(bs.get("title", ""), bs.get("content", "")):
+        return {"ok": False, "error": f"{label}: blocked or JS-shell page"}
+    if len((bs.get("content") or "").strip()) < 80:
+        return {"ok": False, "error": f"{label}: insufficient content"}
+    bs["extractor"] = f"{label}+bs4"
+    bs.setdefault("metadata", {})["outbound_links"] = links
+    return bs
 
 
 def _extract_via_scrapling(url: str, html: str = "") -> dict[str, Any]:
+    proxy = "" if is_no_proxy_host(url) else (os.environ.get("KMM_PROXY") or "").strip()
+    last_err = "scrapling unavailable"
     try:
         from scrapling.fetchers import Fetcher, StealthyFetcher
-    except ImportError:
-        return {"ok": False, "error": "scrapling not installed"}
 
-    proxy = (os.environ.get("KMM_PROXY") or "").strip() or None
-    page = None
-    last_err = "scrapling returned empty page"
-    for cls in (Fetcher, StealthyFetcher):
-        try:
-            kwargs: dict[str, Any] = {"timeout": 25}
-            if proxy:
-                kwargs["proxy"] = proxy
-            page = cls.get(url, **kwargs) if hasattr(cls, "get") else cls.fetch(url, **kwargs)
-            raw_html = getattr(page, "html_content", None) or getattr(page, "body", "") or ""
-            if isinstance(raw_html, bytes):
-                raw_html = raw_html.decode("utf-8", errors="replace")
-            if raw_html and len(raw_html) > 200:
-                links = _extract_outbound_links(raw_html, url)
-                trafi = _extract_via_trafilatura(url, raw_html)
-                if trafi.get("ok"):
-                    trafi["extractor"] = f"scrapling+{cls.__name__}+trafilatura"
-                    trafi.setdefault("metadata", {})["outbound_links"] = links
-                    return trafi
-                bs = _extract_via_bs4(url, raw_html)
-                bs["extractor"] = f"scrapling+{cls.__name__}+bs4"
-                bs.setdefault("metadata", {})["outbound_links"] = links
-                return bs
-        except Exception as exc:
-            last_err = str(exc)
-            continue
+        for cls in (Fetcher, StealthyFetcher):
+            try:
+                kwargs: dict[str, Any] = {"timeout": 25}
+                if proxy:
+                    kwargs["proxy"] = proxy
+                page = cls.get(url, **kwargs) if hasattr(cls, "get") else cls.fetch(url, **kwargs)
+                raw_html = getattr(page, "html_content", None) or getattr(page, "body", "") or ""
+                if isinstance(raw_html, bytes):
+                    raw_html = raw_html.decode("utf-8", errors="replace")
+                if raw_html and len(raw_html) > 200:
+                    parsed = _extract_html_from_fetched(url, raw_html, f"scrapling+{cls.__name__}")
+                    if parsed.get("ok"):
+                        return parsed
+                    last_err = parsed.get("error") or last_err
+            except Exception as exc:
+                last_err = str(exc)
+                continue
+    except ImportError:
+        last_err = "scrapling not installed"
+
+    # Direct curl_cffi Chrome TLS impersonation fallback
+    try:
+        from curl_cffi import requests as cffi_requests  # type: ignore
+
+        cffi_kwargs: dict[str, Any] = {"timeout": 20, "headers": DEFAULT_HEADERS, "impersonate": "chrome"}
+        if proxy:
+            cffi_kwargs["proxies"] = {"http": proxy, "https": proxy}
+        elif is_no_proxy_host(url):
+            cffi_kwargs["proxies"] = {"http": "", "https": ""}
+        resp = cffi_requests.get(url, **cffi_kwargs)
+        resp.raise_for_status()
+        raw_html = resp.content.decode("utf-8", errors="replace") if isinstance(resp.content, (bytes, bytearray)) else str(resp.text)
+        if raw_html and len(raw_html) > 200:
+            parsed = _extract_html_from_fetched(url, raw_html, "curl_cffi")
+            if parsed.get("ok"):
+                return parsed
+            last_err = parsed.get("error") or last_err
+    except ImportError:
+        pass
+    except Exception as exc:
+        last_err = str(exc)
+
     return {"ok": False, "error": last_err}
+
+
+def _is_local_or_private_host(url: str) -> bool:
+    host = (urlparse(url).hostname or "").strip().lower()
+    if not host:
+        return True
+    if host in {"localhost", "::1"} or host.startswith(("127.", "10.", "192.168.")):
+        return True
+    if host.endswith((".local", ".internal")):
+        return True
+    return False
+
+
+def _extract_via_jina_reader(url: str) -> dict[str, Any]:
+    if os.environ.get("KMM_DISABLE_JINA_READER") == "1":
+        return {"ok": False, "error": "jina_reader disabled"}
+    if not url.startswith(("http://", "https://")) or _is_local_or_private_host(url):
+        return {"ok": False, "error": "jina_reader skipped for local/non-http URL"}
+
+    reader_url = f"https://r.jina.ai/{url}"
+    headers = {
+        "User-Agent": DEFAULT_HEADERS["User-Agent"],
+        "Accept": "text/markdown,text/plain;q=0.9,*/*;q=0.8",
+        "X-Return-Format": "markdown",
+    }
+    proxy = (os.environ.get("KMM_PROXY") or "").strip()
+    try:
+        if proxy:
+            resp = requests.get(reader_url, timeout=25, headers=headers, proxies={"http": proxy, "https": proxy})
+        else:
+            resp = requests.get(reader_url, timeout=25, headers=headers)
+        resp.raise_for_status()
+        body = _response_html(resp).strip()
+    except Exception as exc:
+        return {"ok": False, "error": f"jina_reader: {exc}"}
+
+    title = ""
+    markdown = body
+    title_match = re.search(r"^Title:\s*(.+)$", body, flags=re.MULTILINE)
+    if title_match:
+        title = title_match.group(1).strip()
+    marker = "Markdown Content:"
+    if marker in body:
+        markdown = body.split(marker, 1)[1].strip()
+
+    if len(markdown) < 120 or _is_blocked_or_js_shell(title, markdown):
+        return {"ok": False, "error": "jina_reader returned empty or blocked content"}
+
+    return {
+        "ok": True,
+        "title": title or urlparse(url).netloc,
+        "content": markdown,
+        "extractor": "jina_reader",
+        "metadata": {
+            "engine": "jina_reader",
+            "outbound_links": extract_markdown_links(markdown),
+        },
+    }
 
 
 def _extract_via_trafilatura(url: str, html: str) -> dict[str, Any]:

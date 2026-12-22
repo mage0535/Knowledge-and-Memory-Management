@@ -1,15 +1,22 @@
 """Reddit structured thread channel adapter.
 
-Uses Reddit's JSON API (no auth required for read-only public content).
+Uses requests/curl_cffi (supporting SOCKS5 proxies) across Reddit JSON and Atom
+RSS endpoints while capturing outbound links and failing cleanly on blocks.
 """
 
 from __future__ import annotations
 
 import json
-from urllib.error import URLError
-from urllib.request import Request, urlopen
+from urllib.parse import urlparse, urlunparse
+import xml.etree.ElementTree as ET
+
+from bs4 import BeautifulSoup
 
 from . import ChannelAdapter, ChannelContent, register_adapter
+from ._http import extract_markdown_links, http_get
+
+
+ATOM_NS = {"atom": "http://www.w3.org/2005/Atom"}
 
 
 class RedditAdapter(ChannelAdapter):
@@ -23,48 +30,77 @@ class RedditAdapter(ChannelAdapter):
         )
 
     def fetch(self, url_or_id: str, max_comments: int = 30) -> ChannelContent:
-        post_url = url_or_id
+        post_url = url_or_id.strip()
         if not post_url.startswith("http"):
             post_url = f"https://www.reddit.com{post_url}" if post_url.startswith("/") else f"https://www.reddit.com/r/{post_url}"
-        json_url = post_url.rstrip("/") + ".json"
 
+        parsed = urlparse(post_url)
+        clean_base = urlunparse(parsed._replace(query="", fragment="")).rstrip("/")
+
+        errors: list[str] = []
+        for candidate in (f"{clean_base}.json", clean_base.replace("www.reddit.com", "old.reddit.com") + ".json"):
+            try:
+                _code, _final, text = http_get(
+                    candidate,
+                    timeout=18,
+                    impersonate=True,
+                    headers={"User-Agent": "Mozilla/5.0 (compatible; KMM-Collector/0.3)", "Accept": "application/json"},
+                )
+                data = json.loads(text)
+                parsed_json = self._parse_json_thread(data, post_url, max_comments)
+                if parsed_json is not None:
+                    return parsed_json
+            except Exception as exc:
+                errors.append(f"json({candidate}): {exc}")
+
+        # Fallback: Atom RSS feed (often succeeds even when .json returns 403)
+        for rss_url in (f"{clean_base}.rss", clean_base.replace("www.reddit.com", "old.reddit.com") + ".rss"):
+            try:
+                _code, _final, xml_text = http_get(
+                    rss_url,
+                    timeout=18,
+                    impersonate=True,
+                    headers={"User-Agent": "Mozilla/5.0 (compatible; KMM-Collector/0.3)", "Accept": "application/atom+xml,application/xml"},
+                )
+                parsed_rss = self._parse_atom_feed(xml_text, post_url, max_comments)
+                if parsed_rss is not None:
+                    return parsed_rss
+            except Exception as exc:
+                errors.append(f"rss({rss_url}): {exc}")
+
+        return ChannelContent(
+            source_platform="reddit",
+            source_url=post_url,
+            title="Reddit Thread",
+            extraction_quality="failed",
+            metadata={"error": "; ".join(errors) or "reddit fetch failed", "blocked": True},
+        )
+
+    def _parse_json_thread(self, data: object, post_url: str, max_comments: int) -> ChannelContent | None:
         try:
-            req = Request(json_url, headers={"User-Agent": "KMM/0.1.0"})
-            with urlopen(req, timeout=15) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
-        except (URLError, TimeoutError, json.JSONDecodeError) as exc:
-            return ChannelContent(
-                source_platform="reddit",
-                source_url=post_url,
-                title="Reddit Thread",
-                extraction_quality="failed",
-                metadata={"error": str(exc)},
-            )
+            post_data = data[0]["data"]["children"][0]["data"]  # type: ignore[index]
+            comments_data = data[1]["data"]["children"]  # type: ignore[index]
+        except (IndexError, KeyError, TypeError):
+            return None
 
-        try:
-            post_data = data[0]["data"]["children"][0]["data"]
-            comments_data = data[1]["data"]["children"]
-        except (IndexError, KeyError):
-            return ChannelContent(
-                source_platform="reddit",
-                source_url=post_url,
-                title="Reddit Thread",
-                extraction_quality="failed",
-                metadata={"error": "unexpected JSON structure"},
-            )
-
-        title = post_data.get("title", "reddit-thread")
-        author = post_data.get("author", "")
-        subreddit = post_data.get("subreddit", "")
-        body = post_data.get("selftext", "")
+        title = str(post_data.get("title") or "reddit-thread")
+        author = str(post_data.get("author") or "")
+        subreddit = str(post_data.get("subreddit") or "")
+        body = str(post_data.get("selftext") or "")
+        link_url = str(post_data.get("url") or "")
         score = post_data.get("score", 0)
         num_comments = post_data.get("num_comments", 0)
-        created_utc = post_data.get("created_utc")
-        published_at = _format_utc(created_utc)
+        published_at = _format_utc(post_data.get("created_utc"))
+
+        outbound_links: list[dict[str, str]] = []
+        if link_url.startswith(("http://", "https://")) and "reddit.com" not in urlparse(link_url).netloc.lower():
+            outbound_links.append({"url": link_url, "text": title[:120]})
+            body = f"Linked URL: {link_url}\n\n{body}".strip()
+        outbound_links.extend(extract_markdown_links(body))
 
         blocks = [{
             "type": "text",
-            "text": f"# {title}\nr/{subreddit} | u/{author} | Score: {score} | Comments: {num_comments}\n\n{body}",
+            "text": f"# {title}\nr/{subreddit} | u/{author} | Score: {score} | Comments: {num_comments}\n\n{body}".strip(),
             "order": 0,
             "source_ref": post_url,
         }]
@@ -74,7 +110,7 @@ class RedditAdapter(ChannelAdapter):
             if comment.get("body"):
                 blocks.append({
                     "type": "comment",
-                    "text": f"**u/{comment.get('author', 'unknown')}** ({comment.get('score', 0)} pts): {comment['body'][:300]}",
+                    "text": f"**u/{comment.get('author', 'unknown')}** ({comment.get('score', 0)} pts): {comment['body'][:500]}",
                     "order": i + 1,
                     "metadata": {"score": comment.get("score", 0)},
                 })
@@ -83,7 +119,7 @@ class RedditAdapter(ChannelAdapter):
             source_platform="reddit",
             source_url=post_url,
             title=title,
-            author=f"u/{author}",
+            author=f"u/{author}" if author else "",
             published_at=published_at,
             language="en",
             content_blocks=blocks,
@@ -93,7 +129,53 @@ class RedditAdapter(ChannelAdapter):
                 "score": score,
                 "num_comments": num_comments,
                 "comment_count": len(top_comments),
+                "outbound_links": outbound_links[:25],
             },
+        )
+
+    def _parse_atom_feed(self, xml_text: str, post_url: str, max_comments: int) -> ChannelContent | None:
+        if not xml_text or "<feed" not in xml_text:
+            return None
+        root = ET.fromstring(xml_text)
+        entries = root.findall("atom:entry", ATOM_NS)
+        if not entries:
+            return None
+
+        feed_title = (root.findtext("atom:title", default="", namespaces=ATOM_NS) or "").strip()
+        blocks: list[dict] = []
+        outbound_links: list[dict[str, str]] = []
+        post_author = ""
+        published_at = ""
+
+        for idx, entry in enumerate(entries[: max_comments + 1]):
+            entry_author = (entry.findtext("atom:author/atom:name", default="", namespaces=ATOM_NS) or "").strip()
+            entry_title = (entry.findtext("atom:title", default="", namespaces=ATOM_NS) or "").strip()
+            entry_updated = (entry.findtext("atom:updated", default="", namespaces=ATOM_NS) or "").strip()
+            raw_html = entry.findtext("atom:content", default="", namespaces=ATOM_NS) or ""
+            soup = BeautifulSoup(raw_html, "html.parser")
+            for a in soup.find_all("a", href=True):
+                href = str(a.get("href") or "").strip()
+                if href.startswith(("http://", "https://")) and "reddit.com" not in urlparse(href).netloc.lower():
+                    outbound_links.append({"url": href, "text": a.get_text(" ", strip=True)[:120]})
+            text = soup.get_text("\n", strip=True)
+            if idx == 0:
+                post_author = entry_author
+                published_at = entry_updated
+                header = f"# {entry_title or feed_title or 'Reddit Thread'}\nAuthor: {entry_author}\n\n{text}".strip()
+                blocks.append({"type": "text", "text": header, "order": 0, "source_ref": post_url})
+            else:
+                blocks.append({"type": "comment", "text": f"**{entry_author}**: {text[:500]}", "order": idx})
+
+        return ChannelContent(
+            source_platform="reddit",
+            source_url=post_url,
+            title=(feed_title or "Reddit Thread")[:180],
+            author=post_author,
+            published_at=published_at,
+            language="en",
+            content_blocks=blocks,
+            extraction_quality="medium",
+            metadata={"via": "rss", "outbound_links": outbound_links[:25]},
         )
 
 

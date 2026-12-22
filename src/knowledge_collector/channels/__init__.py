@@ -69,7 +69,7 @@ def list_supported_platforms() -> list[str]:
 
 
 # Auto-register built-in adapters (optional, may fail if deps missing)
-for _mod in ("hackernews", "wechat", "reddit", "csdn", "xiaohongshu"):
+for _mod in ("x", "github", "zhihu", "juejin", "arxiv", "hackernews", "wechat", "reddit", "csdn", "xiaohongshu"):
     try:
         __import__(f"knowledge_collector.channels.{_mod}", fromlist=["_"])
     except (ImportError, ModuleNotFoundError):

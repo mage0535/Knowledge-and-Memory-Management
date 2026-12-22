@@ -4,7 +4,19 @@ from __future__ import annotations
 
 import re
 
+from bs4 import BeautifulSoup
+
 from . import ChannelAdapter, ChannelContent, register_adapter
+from ._http import http_get
+
+
+WECHAT_BLOCK_MARKERS = (
+    "当前环境异常",
+    "环境异常",
+    "完成验证",
+    "去验证",
+    "该内容已被发布者删除",
+)
 
 
 class WechatAdapter(ChannelAdapter):
@@ -17,17 +29,14 @@ class WechatAdapter(ChannelAdapter):
         )
 
     def fetch(self, url_or_id: str) -> ChannelContent:
-        import requests
-        from bs4 import BeautifulSoup
-
-        url = url_or_id.replace("wechat:", "")
+        url = url_or_id.replace("wechat:", "", 1).strip()
         try:
-            resp = requests.get(url, timeout=20, headers={
-                "User-Agent": "Mozilla/5.0 (X11; Linux x86_64; rv:134.0) Gecko/20100101 Firefox/134.0",
-                "Accept": "text/html,application/xhtml+xml",
-                "Referer": "https://mp.weixin.qq.com/",
-            })
-            resp.raise_for_status()
+            _code, final_url, html = http_get(
+                url,
+                timeout=20,
+                impersonate=True,
+                headers={"Referer": "https://mp.weixin.qq.com/"},
+            )
         except Exception as exc:
             return ChannelContent(
                 source_platform="wechat",
@@ -37,16 +46,34 @@ class WechatAdapter(ChannelAdapter):
                 metadata={"error": str(exc)},
             )
 
-        soup = BeautifulSoup(resp.text, "html.parser")
+        soup = BeautifulSoup(html, "html.parser")
         title_elem = soup.select_one("#activity-name")
         author_elem = soup.select_one("#js_name")
         date_elem = soup.select_one("#publish_time")
         content_elem = soup.select_one("#js_content")
 
-        title = (title_elem.get_text(strip=True) if title_elem else None) or "WeChat Article"
+        title = (title_elem.get_text(strip=True) if title_elem else None) or ""
         author = (author_elem.get_text(strip=True) if author_elem else "") or ""
         published_at = (date_elem.get_text(strip=True) if date_elem else "") or ""
         body = content_elem.get_text("\n", strip=True) if content_elem else ""
+
+        page_text = soup.get_text(" ", strip=True)
+        if not body and any(marker in page_text for marker in WECHAT_BLOCK_MARKERS):
+            return ChannelContent(
+                source_platform="wechat",
+                source_url=final_url or url,
+                title="WeChat Verification Required",
+                extraction_quality="failed",
+                metadata={"error": "wechat_verification_required", "blocked": True},
+            )
+        if not body:
+            return ChannelContent(
+                source_platform="wechat",
+                source_url=final_url or url,
+                title=title or "WeChat Article",
+                extraction_quality="failed",
+                metadata={"error": "empty #js_content body"},
+            )
 
         outbound_links = []
         if content_elem:
@@ -57,7 +84,7 @@ class WechatAdapter(ChannelAdapter):
 
         blocks = [{
             "type": "text",
-            "text": f"# {title}\n\nAuthor: {author} | Published: {published_at}\n\n{body}",
+            "text": f"# {title or 'WeChat Article'}\n\nAuthor: {author} | Published: {published_at}\n\n{body}",
             "order": 0,
             "source_ref": url,
         }]
@@ -71,14 +98,14 @@ class WechatAdapter(ChannelAdapter):
 
         return ChannelContent(
             source_platform="wechat",
-            source_url=url,
-            title=title,
+            source_url=final_url or url,
+            title=title or "WeChat Article",
             author=author,
             published_at=published_at,
             language="zh" if bool(re.search(r"[\u4e00-\u9fff]", body)) else "unknown",
             content_blocks=blocks,
             image_assets=images,
-            extraction_quality="high" if body else "low",
+            extraction_quality="high",
             metadata={"outbound_links": outbound_links[:25]},
         )
 

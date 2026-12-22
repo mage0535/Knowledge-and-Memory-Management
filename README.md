@@ -17,7 +17,7 @@
 
 ## v0.3.0 核心升级亮点
 
-- **统一全模态流水线 (`ingest_link`)**：输入任意网页/视频/文档链接 → 自动提取正文与字幕（无字幕时自动 `faster-whisper` ASR 降级，含关键帧 RapidOCR）→ 引用/参考链 depth-1 展开 → 本地笔记/gbrain `[[双向链接]]` 与联网知识延伸 → Map-Reduce 长文精炼。
+- **统一全模态流水线 (`ingest_link`)**：输入任意网页/社交/论文/视频/文档链接 → 优先匹配专用渠道适配器（**X/Twitter 含 X 长文、GitHub、知乎、掘金、arXiv、Reddit JSON/RSS、Hacker News、微信公众号、CSDN、小红书**）或 `trafilatura`/`readability`/`curl_cffi`/Scrapling/`r.jina.ai` 采集正文（自动拦截 JS 空壳与反爬验证页）→ 视频支持 **YouTube / B站 / 抖音 / TikTok / 快手**（含短链解析、国内直连与海外代理分流、`--js-runtimes node`、字幕与 `faster-whisper` 离线优先 ASR、可选关键帧 RapidOCR）→ 引用/参考链 depth-1 展开 → 本地 `[[双向链接]]` 与联网延伸 → Map-Reduce 精炼。
 - **封闭式分类与路径安全 (`taxonomy.py`)**：支持通过 `KMM_TAXONOMY_FILE`（模板见 `configs/taxonomy.example.yaml`）配置固定一级分类白名单，规范化输出 `<notes_root>/<Category>/<Topic>/<Topic>.md`，并通过 `KMM_ALLOWED_REMOTE_PREFIXES` 严格拦截未授权云盘路径。
 - **Docling + RapidOCR + Trafilatura + Scrapling 集成**：网页默认 `output_format="markdown", include_links=True` 保留原始引用；文档路由优先 `docling` 处理复杂与扫描 PDF（仅缓存成功解析结果）。
 - **完整 MCP v2 & 本地 HTTP 服务 (`src/http_service.py` + `scripts/kmm_mcp_proxy.py`)**：支持完整 MCP `initialize` / `tools/list` / `tools/call`（13 个工具），并提供带 Bearer Token 鉴权的 loopback HTTP 服务供多智能体与沙箱工作台共享调用。
@@ -107,9 +107,13 @@
 | **PaddleOCR** | ⭐⭐⭐⭐ | 70k⭐ 百度开源高精度 OCR |
 | **book_cache_manager** | ⭐⭐⭐⭐ | 710+书索引+按需缓存+自动精炼 |
 
-### 📝 文章/内容（10 来源）
+### 📝 文章/社交渠道（10 适配器）
 
-微信公众号 / 微博 / 新闻聚合 / 科技新闻 / AI 中文日报 / RSS/博客 / GitHub 热门 / 通用网络文档 / 多格式文档解析
+X / Twitter（含 X Long Articles 长文）/ GitHub（仓库 README、Blob、Issue/PR、Gist）/ 知乎专栏与问答 / 稀土掘金 / arXiv（Atom + HTML5 章节）/ 微信公众号 / Reddit（JSON + Atom RSS）/ Hacker News / CSDN / 小红书（图文+OCR）
+
+### 🎬 知识视频平台（5 平台 + 短链解析）
+
+YouTube（含 `youtu.be`、`/shorts`）/ Bilibili（含 `b23.tv`）/ 抖音（含 `v.douyin.com`、`iesdouyin.com`）/ TikTok（含 `vm/vt.tiktok.com`）/ 快手（含 `v.kuaishou.com`）；支持国内直连与海外视频代理分流、平台 Cookie 文件环境变量配置与 SSR 兜底。
 
 ### 🔬 知识分析（7 工具）
 
@@ -374,6 +378,12 @@ KMM_SERVICE_URL=http://127.0.0.1:18860 KMM_SERVICE_TOKEN_FILE=/path/to/bearer.ke
 ---
 
 ## 更新日志
+
+### 2026-12-22 (v0.3.x 多渠道与知识视频增强)
+
+- **10 大网页与社媒渠道适配器**：新增 `x.py`（FxTwitter/VxTwitter + Draft.js X 长文渲染与外链解析）、`github.py`（Raw/HTML 免限流优先）、`zhihu.py`、`juejin.py`、`arxiv.py`，并将 `reddit.py`（JSON + Atom RSS）、`hackernews.py`、`wechat.py`、`csdn.py`、`xiaohongshu.py` 统一迁移至支持 `socks5h` / `NO_PROXY` / `curl_cffi` TLS 指纹模拟的共享传输层。
+- **反空壳拦截与 Jina Reader 兜底**：`web.py` 增加 `_is_blocked_or_js_shell` 拦截器与 `r.jina.ai` Markdown 回落（可通过 `KMM_DISABLE_JINA_READER=1` 关闭），拒绝将 JS 未启用提示或反爬验证页错误入库。
+- **五平台知识视频采集升级**：`video.py` 支持 YouTube、Bilibili、Douyin、TikTok、Kuaishou 及主流短链跳转，按平台自动分流国内直连与海外代理（`KMM_VIDEO_PROXY` / `KMM_CN_VIDEO_PROXY`），自动探测 `--js-runtimes node` 与可选平台 Cookie 环境变量（`KMM_*_COOKIES_FILE`），并通过 `ffmpeg` PCM 重采样旁路解决部分 `PyAV` 版本下 `faster-whisper` 解码兼容性问题及优先 `local_files_only=True` 离线加载。
 
 ### 2026-12-22 (v0.3.0)
 
